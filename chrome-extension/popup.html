@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>POD ChatGPT Worker</title>
+  <style>
+    body { width: 380px; margin: 0; padding: 14px; font: 13px/1.4 -apple-system, "Segoe UI", sans-serif; color: #1e293b; }
+    h1 { font-size: 15px; margin: 0 0 10px; }
+    label { display: block; font-weight: 600; margin: 10px 0 4px; }
+    input[type="text"], input[type="number"], textarea { box-sizing: border-box; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+    input[type="text"], textarea { width: 100%; }
+    textarea { height: 80px; resize: vertical; }
+    .hint { color: #64748b; font-size: 11px; margin-top: 2px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .box { margin: 10px 0; padding: 8px 10px; border-radius: 8px; background: #f1f5f9; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; background: #94a3b8; }
+    .ok { background: #10b981; } .warn { background: #f59e0b; } .err { background: #ef4444; }
+    button { padding: 8px 12px; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; }
+    .start { background: #059669; color: #fff; flex: 1; } .start:hover { background: #047857; }
+    .pause { background: #f59e0b; color: #fff; flex: 1; } .pause:hover { background: #d97706; }
+    .primary { background: #4f46e5; color: #fff; }
+    .link { background: none; color: #4f46e5; padding: 0; font-weight: 400; }
+    button:disabled { opacity: .45; cursor: default; }
+    .counters { display: flex; gap: 6px; margin-top: 8px; }
+    .counters div { flex: 1; text-align: center; border-radius: 8px; padding: 6px 0; background: #fff; }
+    .counters b { display: block; font-size: 18px; }
+    #slots div, #qa-slots div { font-size: 12px; margin: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #saved { color: #10b981; margin-left: 8px; visibility: hidden; }
+  </style>
+</head>
+<body>
+  <h1>POD Extractor – ChatGPT Worker <span id="version" style="font-weight:400;color:#64748b;font-size:12px"></span></h1>
+
+  <div class="row">
+    <button id="start" class="start" type="button">▶ Tiếp tục</button>
+    <button id="pause" class="pause" type="button">⏸ Tạm dừng</button>
+  </div>
+
+  <div class="hint" style="margin:6px 0 0">Tự chạy: chỉ cần bấm “Tách Design qua ChatGPT” trên Web App. Tạm dừng chỉ dùng khi muốn dừng khẩn cấp.</div>
+  <div class="box">
+    <div><span id="dot-webapp" class="dot"></span><b>Web App:</b> <span id="st-webapp">Đang kiểm tra...</span></div>
+    <div><span id="dot-pool" class="dot"></span><b>Worker:</b> <span id="st-pool">...</span></div>
+    <div class="counters">
+      <div>Đang chạy<b id="c-running">0</b></div>
+      <div>Hoàn thành<b id="c-done">0</b></div>
+      <div>Lỗi<b id="c-failed">0</b></div>
+      <div>Hàng đợi<b id="c-queue">–</b></div>
+    </div>
+    <div id="slots" style="margin-top:8px"></div>
+    <div style="margin-top:8px"><span id="dot-qa" class="dot"></span><b>Gemini QA:</b> <span id="st-qa">...</span></div>
+    <div id="qa-slots"></div>
+    <div class="hint" style="margin-top:4px">Đếm trong phiên này của trình duyệt. <button id="reset-stats" class="link" type="button">Đặt lại</button></div>
+  </div>
+
+  <div class="row">
+    <span style="margin:0">Tab ChatGPT: <b>1 tab</b> (cố định)</span>
+  </div>
+  <div class="hint">Chỉ 1 tab ChatGPT làm lần lượt từng ảnh (chậm hơn nhưng tách kỹ hơn, không bị giới hạn
+    tốc độ của tài khoản ChatGPT Plus). Tab tự mở trong cửa sổ Chrome hiện tại khi có ảnh chờ.</div>
+  <div class="row" style="margin-top:8px">
+    <label for="qa-tab-count" style="margin:0">Số tab Gemini QA tối đa (0–4)</label>
+    <input id="qa-tab-count" type="number" min="0" max="4" value="2" style="width:64px" />
+  </div>
+  <div class="hint">Tab Gemini chấm điểm từng design (so với mockup gốc), chỉ mở khi có ảnh chờ chấm và tự đóng khi hết. 0 = tắt QA.</div>
+  <label style="font-weight:400;display:flex;gap:6px;align-items:center;margin-top:6px">
+    <input id="auto-close" type="checkbox" /> Tự đóng tab khi xong lô (bỏ chọn = giữ lại 1 tab)
+  </label>
+
+  <label for="web-app-url">Web App URL</label>
+  <input id="web-app-url" type="text" spellcheck="false" />
+
+  <div class="row" style="margin-top:10px">
+    <label for="prompt" style="margin:0">Prompt tách design</label>
+    <button id="reset-prompt" class="link" type="button">Khôi phục mặc định</button>
+  </div>
+  <textarea id="prompt" spellcheck="false"></textarea>
+  <div class="hint">Để trống (khuyên dùng) = dùng prompt do Web App gửi kèm, có màu nền Chroma (#FF00FF / #00FF00) chọn riêng cho từng ảnh. Prompt riêng ở đây luôn được nối thêm quy tắc nền Chroma.</div>
+
+  <div style="margin-top:12px">
+    <button id="save" class="primary" type="button">Lưu cài đặt</button><span id="saved">Đã lưu ✓</span>
+  </div>
+
+  <script src="defaults.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

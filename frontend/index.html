@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="vi" class="h-full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>POD Extractor AI</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: "Segoe UI", system-ui, sans-serif; }
+    .dropzone-active { border-color: #6366f1 !important; background-color: #eef2ff; }
+    .checker {
+      background-image:
+        linear-gradient(45deg, #e2e8f0 25%, transparent 25%, transparent 75%, #e2e8f0 75%),
+        linear-gradient(45deg, #e2e8f0 25%, transparent 25%, transparent 75%, #e2e8f0 75%);
+      background-size: 12px 12px;
+      background-position: 0 0, 6px 6px;
+    }
+  </style>
+  <style>
+    body[data-flow="scrape"] .design-only { display: none; }
+    #batch-dashboard[data-batch-flow="scrape"] .dash-design { display: none; }
+  </style>
+</head>
+<body class="h-full bg-slate-50 text-slate-800">
+  <div class="mx-auto max-w-5xl px-6 py-10">
+
+    <!-- Header -->
+    <header class="mb-8 flex items-center justify-between border-b border-slate-200 pb-6">
+      <div class="flex items-center gap-3">
+        <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">P</div>
+        <div>
+          <h1 class="text-xl font-bold">POD Extractor AI</h1>
+          <p class="text-sm text-slate-500">Tool tạo Listing bằng AI (ChatGPT)</p>
+        </div>
+      </div>
+      <span id="phase-badge" class="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-700">Giai đoạn 4</span>
+    </header>
+
+    <!-- Main card -->
+    <main class="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+      <!-- Mode selection -->
+      <h2 class="mb-4 font-semibold">1. Chọn chế độ xử lý</h2>
+      <div id="mode-list" class="mb-8 grid gap-4">
+        <!-- Jobs go through /api/batches + the Chrome extension. -->
+        <label class="cursor-pointer rounded-xl border-2 border-slate-200 p-5 transition hover:border-emerald-300 has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
+          <input type="radio" name="mode" value="chatgpt-batch" checked class="sr-only" />
+          <div class="mb-1 font-semibold">Tách Design qua ChatGPT (hàng loạt)</div>
+          <div class="text-sm text-slate-500">Tối đa 100 ảnh/lần. Extension Chrome chạy nhiều tab ChatGPT song song, kết quả tự về, tách nền giữ nguyên chữ và xuất PNG trong suốt.</div>
+        </label>
+        <label class="cursor-pointer rounded-xl border-2 border-slate-200 p-5 transition hover:border-sky-300 has-[:checked]:border-sky-500 has-[:checked]:bg-sky-50">
+          <input type="radio" name="mode" value="scrape-listing" class="sr-only" />
+          <div class="mb-1 font-semibold">📦 Tạo listing dựa trên Data cào</div>
+          <div class="text-sm text-slate-500">1 ảnh sản phẩm upload → 1 Listing tương tự (Mockup, Title, 3 Tags, Description). Bỏ qua tách Design và chấm QA — ChatGPT phân tích thẳng ảnh sản phẩm.</div>
+        </label>
+      </div>
+
+      <!-- Tách Design qua ChatGPT — batch of up to 100 photos, worked by the
+           Chrome extension's pool of ChatGPT tabs. -->
+      <section id="batch-panel">
+        <!-- Two independent flows, chosen before uploading -->
+        <div id="flow-switch" class="design-only mb-4 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 text-sm">
+          <button type="button" data-flow="auto" class="flow-btn rounded-lg px-3 py-2.5 text-left transition">
+            <span class="block font-semibold">⚡ Luồng 1: Auto-Listing</span>
+            <span class="block text-xs opacity-75">Upload → Design → QA → Listing + SEO</span>
+          </button>
+          <button type="button" data-flow="studio" class="flow-btn rounded-lg px-3 py-2.5 text-left transition">
+            <span class="block font-semibold">🎨 Luồng 2: Design &amp; Custom Studio</span>
+            <span class="block text-xs opacity-75">Upload → Design → QA → tự chọn biến thể</span>
+          </button>
+        </div>
+
+        <div id="batch-dropzone"
+             class="mb-3 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 px-6 py-8 text-center transition">
+          <p class="font-medium">Kéo &amp; thả ảnh mẫu vào đây</p>
+          <p class="mb-3 text-xs text-slate-500">Tối đa 100 ảnh · tự chạy ngay khi thả</p>
+          <input id="batch-input" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.bmp" class="hidden" />
+          <button id="batch-browse" type="button" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700">Chọn ảnh</button>
+        </div>
+        <div id="batch-selected" class="mb-3 hidden items-center justify-between rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+          <span id="batch-selected-text"></span>
+          <button id="batch-clear" type="button" class="text-red-500 hover:underline">Xoá danh sách</button>
+        </div>
+
+        <details class="design-only mb-3 rounded-xl border border-slate-200 text-sm">
+          <summary class="cursor-pointer select-none px-4 py-2.5 font-medium text-slate-600">⚙️ Tùy chỉnh tách nền &amp; QA</summary>
+          <div class="grid gap-4 border-t border-slate-200 p-4 sm:grid-cols-2">
+            <div>
+              <label for="bopt-method" class="text-xs font-medium text-slate-600">Chế độ tách nền</label>
+              <select id="bopt-method" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                <option value="chroma" selected>Chroma-Key 100% (khuyên dùng)</option>
+                <option value="design">Nền trắng (dự phòng)</option>
+                <option value="ai">AI (ảnh chụp thật)</option>
+              </select>
+            </div>
+            <div>
+              <label for="bopt-holes" class="text-xs font-medium text-slate-600">Vùng trắng kín (chỉ nền trắng)</label>
+              <select id="bopt-holes" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                <option value="auto">Tự động</option>
+                <option value="thin">Chỉ lỗ sau viền mỏng</option>
+                <option value="keep">Giữ tất cả</option>
+                <option value="remove">Xóa tất cả</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label for="bopt-tolerance" class="text-xs font-medium text-slate-600">Ngưỡng tách nền</label>
+              <div class="mt-1 flex items-center gap-3">
+                <input id="bopt-tolerance" type="range" min="5" max="50" step="1" value="26" class="flex-1 accent-emerald-600" />
+                <span id="bopt-tolerance-value" class="w-8 text-right font-semibold">26</span>
+              </div>
+            </div>
+            <label class="flex items-center gap-2">
+              <input id="bopt-auto-crop" type="checkbox" checked class="h-4 w-4 accent-emerald-600" />
+              Cắt viền thừa, đệm
+              <input id="bopt-crop-padding" type="number" min="0" max="1000" value="24" class="w-16 rounded-lg border border-slate-300 px-2 py-1" /> px
+            </label>
+            <div class="flex flex-wrap gap-4">
+              <label class="flex items-center gap-2"><input id="bopt-defringe" type="checkbox" checked class="h-4 w-4 accent-emerald-600" /> Khử viền</label>
+              <label class="flex items-center gap-2"><input id="bopt-edge-refine" type="checkbox" checked class="h-4 w-4 accent-emerald-600" /> Mượt cạnh</label>
+            </div>
+            <label class="flex items-center gap-2 sm:col-span-2">
+              <input id="qa-auto-retry" type="checkbox" checked disabled class="h-4 w-4 accent-emerald-600" />
+              Ảnh QA chưa đạt (≤ 90 điểm) → tự tách lại sau mỗi lượt, tối đa 3 lượt chạy (luôn bật) — Listing tạo sau khi cả lô xong
+            </label>
+          </div>
+        </details>
+
+        <button id="batch-start" type="button" disabled
+                class="w-full rounded-xl bg-emerald-600 px-6 py-3 font-semibold text-white transition enabled:hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300">
+          Bắt đầu
+        </button>
+
+        <!-- Dashboard -->
+        <div id="batch-dashboard" class="mt-6 hidden">
+          <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              <span id="flow-badge" class="rounded-full bg-slate-800 px-2.5 py-1 font-semibold text-white"></span>
+              <span class="rounded-full bg-slate-200 px-2.5 py-1">Chờ <b id="cnt-pending">0</b></span>
+              <span class="dash-design rounded-full bg-indigo-100 px-2.5 py-1 text-indigo-800">Đang tách <b id="cnt-processing">0</b></span>
+              <span class="dash-design rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">Tách nền <b id="cnt-cutout">0</b></span>
+              <span class="dash-design rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">Design xong <b id="cnt-done">0</b></span>
+              <span class="rounded-full bg-red-100 px-2.5 py-1 text-red-700">Lỗi <b id="cnt-failed">0</b></span>
+              <span class="dash-design mx-1 text-slate-300">|</span>
+              <span class="dash-design rounded-full bg-slate-200 px-2.5 py-1">QA chờ <b id="qa-pending">0</b></span>
+              <span class="dash-design rounded-full bg-violet-100 px-2.5 py-1 text-violet-800">Đang chấm <b id="qa-processing">0</b></span>
+              <span class="dash-design rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800" title="Điểm QA trên 90 (91–100)">🟢 Đạt &gt;90 <b id="qa-pass">0</b></span>
+              <span class="dash-design rounded-full bg-amber-100 px-2.5 py-1 text-amber-800" title="Điểm QA 75–90: chưa đạt, tách lại ở lượt sau">🟡 Chưa đạt 75–90 <b id="qa-warn">0</b></span>
+              <span class="dash-design rounded-full bg-red-100 px-2.5 py-1 text-red-700" title="Điểm QA dưới 75: không đạt, tách lại ở lượt sau">🔴 Không đạt &lt;75 <b id="qa-fail">0</b></span>
+              <span id="qa-error-wrap" class="hidden rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">⚠️ <b id="qa-error">0</b></span>
+              <span class="mx-1 text-slate-300">|</span>
+              <span class="rounded-full bg-sky-100 px-2.5 py-1 text-sky-800">🛍️ Listing <b id="cnt-listing">0</b></span>
+              <span id="batch-run" class="ml-auto hidden rounded-full px-2.5 py-1 font-semibold"></span>
+              <span class="text-slate-500" id="batch-elapsed"></span>
+            </div>
+            <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200"><div id="batch-progress" class="h-1.5 bg-emerald-500 transition-all" style="width:0%"></div></div>
+            <p class="mt-1.5 text-xs text-slate-500"><span id="batch-workers"></span> <span id="batch-qa-workers"></span></p>
+            <p id="batch-warning" class="mt-1 hidden text-sm font-medium text-red-600"></p>
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+              <a id="batch-full-zip" href="#" class="pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Tải toàn bộ Lô (.ZIP)</a>
+              <a id="batch-zip" href="#" class="dash-design pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">PNG trong suốt (.ZIP)</a>
+              <a id="batch-zip-passed" href="#" class="dash-design pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Chỉ Đạt chuẩn (.ZIP)</a>
+              <button id="batch-retry-failed" type="button" class="rounded-lg border border-red-300 px-3 py-1.5 text-red-700 hover:bg-red-50">Chạy lại ảnh lỗi</button>
+              <button id="batch-reprocess" type="button" class="dash-design rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100" title="Tách nền + hậu kỳ lại các ảnh đã xong theo thông số đang chọn">Tách nền lại cả lô</button>
+            </div>
+          </div>
+          <!-- Chọn Design → tải PNG trong suốt chuẩn Photoshop (32-bit RGBA, 300 DPI) -->
+          <div id="pick-bar" class="dash-design mt-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-2 text-xs">
+            <span class="font-semibold text-slate-700">🖼️ Design cho Photoshop:</span>
+            <button id="pick-all" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100">Chọn tất cả Design</button>
+            <button id="pick-none" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100">Bỏ chọn tất cả</button>
+            <span id="pick-count" class="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">Đã chọn 0 Design</span>
+            <a id="pick-download" href="#" class="pointer-events-none ml-auto rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Tải Design đã chọn (.ZIP)</a>
+          </div>
+          <div id="batch-grid" class="mt-3 space-y-3"></div>
+        </div>
+      </section>
+
+      <!-- Result / notice -->
+      <div id="result" class="mt-6 hidden rounded-xl border p-4 text-sm"></div>
+    </main>
+
+    <footer class="mt-8 text-center text-xs text-slate-400">
+      POD Extractor AI · Hybrid Architecture · FastAPI + Tailwind + Vanilla JS · Mode A: tách nền + hậu kỳ 300 DPI · Mode B: AI flat + tách nền
+    </footer>
+  </div>
+
+  <!-- Side-by-side comparison: original mockup vs extracted design + Gemini QA notes -->
+  <div id="compare" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/60 p-4">
+    <div class="max-h-full w-full max-w-5xl overflow-auto rounded-2xl bg-white p-5 shadow-xl">
+      <div class="mb-3 flex items-center gap-3">
+        <h3 id="cmp-title" class="flex-1 truncate font-semibold"></h3>
+        <span id="cmp-badge"></span>
+        <button id="cmp-close" type="button" class="rounded-lg px-3 py-1 text-xl leading-none text-slate-500 hover:bg-slate-100" aria-label="Đóng">×</button>
+      </div>
+      <div class="grid gap-3 md:grid-cols-2">
+        <figure>
+          <figcaption class="mb-1 text-sm font-medium text-slate-600">Mockup gốc</figcaption>
+          <div class="flex h-[60vh] items-center justify-center rounded-lg border border-slate-200 bg-white">
+            <img id="cmp-mockup" alt="Mockup gốc" class="max-h-full max-w-full object-contain" />
+          </div>
+        </figure>
+        <figure>
+          <figcaption class="mb-1 flex items-center gap-1 text-sm font-medium text-slate-600">
+            <span class="flex-1">Design đã tách nền</span>
+            <button type="button" data-cmp-bg="gray" class="rounded px-2 py-0.5 text-xs ring-emerald-500" style="background:#808080;color:#fff">Xám</button>
+            <button type="button" data-cmp-bg="checker" class="checker rounded px-2 py-0.5 text-xs ring-emerald-500">Ô caro</button>
+            <button type="button" data-cmp-bg="white" class="rounded border px-2 py-0.5 text-xs ring-emerald-500">Trắng</button>
+            <button type="button" data-cmp-bg="black" class="rounded bg-black px-2 py-0.5 text-xs text-white ring-emerald-500">Đen</button>
+          </figcaption>
+          <div id="cmp-design-box" class="flex h-[60vh] items-center justify-center rounded-lg border border-slate-200">
+            <img id="cmp-design" alt="Design đã tách nền" class="max-h-full max-w-full object-contain" />
+          </div>
+        </figure>
+      </div>
+      <div class="mt-4 rounded-xl bg-slate-50 p-4 text-sm">
+        <p class="font-semibold">Nhận xét của Gemini QA</p>
+        <p id="cmp-summary" class="mt-1"></p>
+        <p class="mt-2"><b>Chữ:</b> <span id="cmp-text"></span></p>
+        <p class="mt-1"><b>Họa tiết, tỷ lệ, nền:</b> <span id="cmp-visual"></span></p>
+        <p id="cmp-previous" class="mt-2 text-slate-500"></p>
+        <p id="cmp-meta" class="mt-2 text-xs text-slate-500"></p>
+      </div>
+      <div class="mt-3 flex flex-wrap gap-2">
+        <a id="cmp-download" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700" download>Tải PNG</a>
+        <button id="cmp-requeue" type="button" class="rounded-lg border border-violet-300 px-4 py-2 text-sm text-violet-700 hover:bg-violet-50 disabled:opacity-40">Gemini chấm lại</button>
+      </div>
+      <div class="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-slate-200 p-3 text-sm">
+        <label class="min-w-[12rem]">
+          <span class="text-xs font-medium text-slate-600">Tách nền lại riêng ảnh này — Chế độ</span>
+          <select id="cmp-method" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5">
+            <option value="chroma">Chroma-Key</option>
+            <option value="design">Nền trắng</option>
+            <option value="ai">AI (isnet)</option>
+          </select>
+        </label>
+        <label class="flex-1 min-w-[16rem]">
+          <span class="text-xs font-medium text-slate-600">Vùng trắng kín (nền trắng)</span>
+          <select id="cmp-holes" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5">
+            <option value="auto">Tự động: xóa mọi hốc trắng tinh, giữ chi tiết kem có đổ bóng</option>
+            <option value="thin">Chỉ xóa lỗ sau viền mỏng (giữ ruột chữ trắng, mắt trắng)</option>
+            <option value="keep">Giữ mọi vùng trắng kín</option>
+            <option value="remove">Xóa mọi vùng trắng kín</option>
+          </select>
+        </label>
+        <label>
+          <span class="text-xs font-medium text-slate-600">Tolerance</span>
+          <input id="cmp-tolerance" type="number" min="5" max="50" class="mt-1 block w-20 rounded-lg border border-slate-300 px-2 py-1.5" />
+        </label>
+        <button id="cmp-recut" type="button" class="rounded-lg bg-slate-800 px-4 py-2 font-semibold text-white hover:bg-slate-900 disabled:opacity-40">Tách nền lại</button>
+        <span id="cmp-recut-msg" class="text-xs text-slate-500"></span>
+      </div>
+    </div>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    const ACCEPT = /\.(png|jpe?g|webp|bmp)$/i;
+    const MAX_MB = 25;
+
+    // Two modes: "chatgpt-batch" (Tách Design qua ChatGPT + QA Gemini) and
+    // "scrape-listing" (Tạo listing dựa trên Data cào: photo → listing, no design, no QA).
+    // Both run as batches through /api/batches and the Chrome extension.
+    function currentMode() {
+      return document.querySelector('input[name="mode"]:checked').value;
+    }
+
+    // ---- Tách Design qua ChatGPT — batch of up to 100 photos -------------
+    // The server queues one job per photo; the Chrome extension's ChatGPT
+    // tabs take them in parallel. This dashboard polls /api/batches/{id}.
+    const BATCH_MAX = 100;
+    const UPLOAD_CHUNK = 5;          // photos uploaded (and resized by the server) at a time
+    const batch = { files: [], id: null, cards: [], poll: null, startedAt: 0, noWorkerSince: 0 };
+
+    function batchOptions() {
+      return {
+        method: $("bopt-method").value,
+        holes: $("bopt-holes").value,
+        tolerance: parseInt($("bopt-tolerance").value, 10),
+        auto_crop: $("bopt-auto-crop").checked,
+        crop_padding: parseInt($("bopt-crop-padding").value, 10) || 0,
+        defringe: $("bopt-defringe").checked,
+        edge_refine: $("bopt-edge-refine").checked,
+      };
+    }
+    function setBatchOptions(o) {
+      if (!o) return;
+      $("bopt-method").value = o.method;
+      $("bopt-holes").value = o.holes;
+      $("bopt-tolerance").value = o.tolerance;
+      $("bopt-tolerance-value").textContent = o.tolerance;
+      $("bopt-auto-crop").checked = o.auto_crop;
+      $("bopt-crop-padding").value = o.crop_padding;
+      $("bopt-defringe").checked = o.defringe;
+      $("bopt-edge-refine").checked = o.edge_refine;
+    }
+    $("bopt-tolerance").addEventListener("input", (e) => ($("bopt-tolerance-value").textContent = e.target.value));
+
+    // ---- choosing files ----
+    $("batch-browse").addEventListener("click", () => $("batch-input").click());
+    $("batch-input").addEventListener("change", (e) => { addBatchFiles(e.target.files); e.target.value = ""; });
+    const bdz = $("batch-dropzone");
+    ["dragover", "dragenter"].forEach((ev) => bdz.addEventListener(ev, (e) => { e.preventDefault(); bdz.classList.add("dropzone-active"); }));
+    ["dragleave", "drop"].forEach((ev) => bdz.addEventListener(ev, (e) => { e.preventDefault(); bdz.classList.remove("dropzone-active"); }));
+    bdz.addEventListener("drop", (e) => addBatchFiles(e.dataTransfer.files));
+    $("batch-clear").addEventListener("click", () => { batch.files = []; renderSelection(); });
+
+    function addBatchFiles(list) {
+      const skipped = [];
+      for (const file of list) {
+        if (!ACCEPT.test(file.name)) { skipped.push(`${file.name} (định dạng)`); continue; }
+        if (file.size > MAX_MB * 1024 * 1024) { skipped.push(`${file.name} (> ${MAX_MB} MB)`); continue; }
+        if (batch.files.length >= BATCH_MAX) { skipped.push(`${file.name} (quá ${BATCH_MAX} ảnh)`); continue; }
+        batch.files.push(file);
+      }
+      renderSelection();
+      if (skipped.length) showResult(`Bỏ qua ${skipped.length} file: ${skipped.slice(0, 5).join(", ")}${skipped.length > 5 ? "…" : ""}`, "error");
+      else hideResult();
+      // Dropped / picked → the batch starts right away (no extra click).
+      if (batch.files.length && !$("batch-start").dataset.busy) startBatch();
+    }
+    function renderSelection() {
+      const n = batch.files.length;
+      const mb = batch.files.reduce((a, f) => a + f.size, 0) / 1024 / 1024;
+      $("batch-selected").classList.toggle("hidden", n === 0);
+      $("batch-selected").classList.toggle("flex", n > 0);
+      $("batch-selected-text").textContent = `${n} ảnh đã chọn · ${mb.toFixed(1)} MB`;
+      $("batch-start").disabled = n === 0;
+      $("batch-start").classList.toggle("hidden", n === 0 && !$("batch-start").dataset.busy);
+      $("batch-start").textContent = n ? `${startLabel(currentFlow())} (${n} ảnh)` : "Bắt đầu";
+    }
+    function startLabel(flow) {
+      return flow === "scrape" ? "Bắt đầu tạo Listing từ Data cào" : flow === "auto" ? "Bắt đầu Auto-Listing" : "Bắt đầu tách Design";
+    }
+
+    // ---- chọn Design → Photoshop ----
+    const picked = new Set(); // jobIds of the chosen designs (batch on screen)
+    const pickable = () => batch.cards.filter((c) => c.job && c.job.status === "COMPLETED" && c.job.cutout && c.job.cutout.status === "DONE");
+    function renderPick() {
+      const ready = new Set(pickable().map((c) => c.job.jobId));
+      for (const id of [...picked]) if (!ready.has(id)) picked.delete(id); // design redone / not there any more
+      const n = picked.size;
+      $("pick-count").textContent = `Đã chọn ${n} Design`;
+      $("pick-count").className = `rounded-full px-2.5 py-1 font-semibold ${n ? "bg-violet-100 text-violet-800" : "bg-slate-100 text-slate-700"}`;
+      const a = $("pick-download");
+      const ids = [...picked];
+      a.href = n === 1 ? `/api/design-jobs/${ids[0]}/photoshop-png` : n ? `/api/design-jobs/photoshop-zip?ids=${ids.join(",")}` : "#";
+      a.textContent = n === 1 ? "Tải Design đã chọn (.PNG)" : n ? `Tải ${n} Design đã chọn (.ZIP)` : "Tải Design đã chọn (.ZIP)";
+      a.classList.toggle("pointer-events-none", !n);
+      a.classList.toggle("bg-slate-300", !n);
+      a.classList.toggle("bg-violet-600", !!n);
+      $("pick-all").disabled = !ready.size;
+      for (const card of batch.cards) {
+        const box = card.el.querySelector(".pick-box");
+        const on = !!card.job && picked.has(card.job.jobId);
+        if (box.checked !== on) box.checked = on;
+        card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn Design" : "Chọn Design";
+        card.el.classList.toggle("ring-2", on);
+        card.el.classList.toggle("ring-violet-300", on);
+      }
+    }
+
+    // ---- dashboard cards ----
+    function makeCard(index, name, thumbUrl) {
+      const el = document.createElement("div");
+      el.className = "card rounded-xl border border-slate-200 bg-white p-3 text-xs";
+      el.innerHTML = `
+        <div class="flex flex-col gap-3 lg:flex-row">
+          <div class="design-col w-full shrink-0 lg:w-[290px]">
+            <div class="flex items-center gap-1">
+              <img class="src h-32 w-[128px] shrink-0 cursor-zoom-in rounded-lg border border-slate-100 bg-white object-contain" alt="Ảnh gốc" title="Ảnh gốc" />
+              <span class="arrow text-slate-300">→</span>
+              <a class="out-link pointer-events-none block w-[128px] shrink-0" target="_blank" rel="noopener" title="Design PNG — bấm để so sánh">
+                <div class="out-wait flex h-32 items-center justify-center rounded-lg border border-dashed border-slate-200 text-slate-400">…</div>
+                <img class="out checker hidden h-32 w-full cursor-pointer rounded-lg border border-emerald-200 object-contain" alt="Design PNG" loading="lazy" />
+              </a>
+            </div>
+            <label class="pick mt-1.5 hidden w-fit cursor-pointer select-none items-center gap-1.5 rounded-md border border-slate-300 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 has-[:checked]:border-violet-500 has-[:checked]:bg-violet-50 has-[:checked]:text-violet-800">
+              <input type="checkbox" class="pick-box h-4 w-4 accent-violet-600" /> <span class="pick-text">Chọn Design</span>
+            </label>
+            <p class="name mt-1.5 truncate font-medium" title=""></p>
+            <p class="st text-slate-500"></p>
+            <div class="mt-1 flex flex-wrap items-center gap-1">
+              <button type="button" class="qa hidden truncate rounded px-2 py-0.5 text-left font-semibold" title="Xem so sánh song song"></button>
+              <a class="dl hidden rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-700" title="PNG 32-bit trong suốt (RGBA), độ phân giải gốc, 300 DPI">Tải PNG Photoshop</a>
+              <button type="button" class="retry hidden rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700">Chạy lại</button>
+            </div>
+          </div>
+          <div class="listing-col min-w-0 flex-1"></div>
+        </div>`;
+      el.querySelector(".src").src = thumbUrl;
+      const title = el.querySelector(".name");
+      title.textContent = `#${index + 1} ${name}`;
+      title.title = name;
+      const card = { el, index, name, job: null, file: null, uploadError: null };
+      el.querySelector(".retry").addEventListener("click", () => retryCard(card));
+      el.querySelector(".pick-box").addEventListener("change", (e) => {
+        if (!card.job) return;
+        if (e.target.checked) picked.add(card.job.jobId); else picked.delete(card.job.jobId);
+        renderPick();
+      });
+      // The original / design thumbnails and the QA badge → side-by-side comparison.
+      el.querySelector(".design-col").addEventListener("click", (event) => {
+        if (event.target.closest(".retry, .dl, .pick")) return;
+        if (!event.target.closest(".out-link, .src, .qa")) return;
+        if (event.target.closest(".out-link") && !event.metaKey) event.preventDefault();
+        if (card.job && card.job.cutout && card.job.cutout.status === "DONE") openCompare(card);
+      });
+      $("batch-grid").appendChild(el);
+      return card;
+    }
+
+    function cardStatus(card) {
+      const job = card.job;
+      if (card.uploadError) return ["Lỗi tải lên: " + card.uploadError, "text-red-600", true];
+      if (!job) return ["Đang tải lên...", "text-slate-500", false];
+      const cut = job.cutout || {};
+      if (job.status === "SCRAPE") {
+        const l = (job.listings || []).find((x) => x.kind === "LISTING_SCRAPE");
+        if (!l) return ["📦 Data cào · chưa có Listing", "text-slate-500", false];
+        if (l.status === "COMPLETED" && l.result) return ["📦 Data cào · ✓ Listing xong", "text-emerald-700", false];
+        if (l.status === "FAILED") return ["📦 Data cào · lỗi tạo Listing", "text-red-600", false];
+        return [l.status === "PROCESSING" ? "📦 Data cào · ChatGPT đang tạo Listing…" : "📦 Data cào · chờ tab ChatGPT", "text-sky-700", false];
+      }
+      if (job.status === "PENDING") {
+        const again = job.retries ? ` · chạy lại lần ${job.retries}` :
+          job.qaRegenerations ? ` · lượt ${job.run || job.qaRegenerations + 1}/3: QA chưa đạt → tách lại` : "";
+        return [`Đang chờ${again}`, "text-slate-500", false];
+      }
+      if (job.status === "PROCESSING") {
+        const secs = job.startedAt ? Math.round((Date.now() - Date.parse(job.startedAt)) / 1000) : 0;
+        return [`ChatGPT đang tách Design… ${secs}s`, "text-indigo-700", false];
+      }
+      if (job.status === "FAILED") return ["Lỗi: " + (job.error || "không rõ"), "text-red-600", true];
+      if (cut.status === "RUNNING") return ["Đang tách nền...", "text-amber-700", false];
+      if (cut.status === "FAILED") return ["Lỗi tách nền: " + (cut.error || ""), "text-red-600", true];
+      const f = cut.final || {};
+      return [`✓ Design ${f.width}×${f.height}`, "text-emerald-700", false];
+    }
+
+    function renderCard(card) {
+      const [text, color, canRetry] = cardStatus(card);
+      const st = card.el.querySelector(".st");
+      st.textContent = text;
+      st.title = (card.job && (card.job.error || card.job.lastError)) || "";
+      st.className = `st mt-0.5 ${color}`;
+      card.el.querySelector(".retry").classList.toggle("hidden", !canRetry);
+      const final = card.job && card.job.cutout && card.job.cutout.status === "DONE" && card.job.cutout.final;
+      const out = card.el.querySelector(".out");
+      const link = card.el.querySelector(".out-link");
+      const dl = card.el.querySelector(".dl");
+      if (final) {
+        if (!out.src.endsWith(final.download_url)) out.src = final.download_url;
+        link.href = final.download_url;
+        dl.href = `/api/design-jobs/${card.job.jobId}/photoshop-png`; // 32-bit RGBA, 300 DPI, <tên>_design_transparent.png
+      }
+      const pick = card.el.querySelector(".pick");
+      pick.classList.toggle("hidden", !final);
+      pick.classList.toggle("flex", !!final);
+      const on = !!final && picked.has(card.job.jobId);
+      card.el.querySelector(".pick-box").checked = on;
+      card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn Design" : "Chọn Design";
+      card.el.classList.toggle("ring-2", on);
+      card.el.classList.toggle("ring-violet-300", on);
+      out.classList.toggle("hidden", !final);
+      card.el.querySelector(".out-wait").classList.toggle("hidden", !!final);
+      const scrape = !!(card.job && card.job.status === "SCRAPE"); // Data cào: no design column
+      link.classList.toggle("hidden", scrape);
+      card.el.querySelector(".arrow").classList.toggle("hidden", scrape);
+      link.classList.toggle("pointer-events-none", !final);
+      dl.classList.toggle("hidden", !final);
+      const [qaText, qaClass] = qaBadge(card.job);
+      const qa = card.el.querySelector(".qa");
+      qa.textContent = qaText;
+      qa.className = `qa truncate rounded px-2 py-0.5 text-left font-semibold ${qaClass}` + (qaText ? "" : " hidden");
+      qa.title = (card.job && card.job.qa && card.job.qa.result && card.job.qa.result.summaryVi) || (card.job && card.job.qa && card.job.qa.error) || "";
+      card.el.classList.toggle("border-red-300", canRetry);
+      card.el.classList.toggle("border-emerald-300", !!final);
+      if (compare.card === card) renderCompare();
+      if (window.PodListing) PodListing.renderCard(card);
+    }
+
+    // 🟢 Đạt (> 90, i.e. 91–100) | 🟡 Chưa đạt (75–90) | 🔴 Không đạt (< 75). Only Đạt passes.
+    function qaBadge(job) {
+      const qa = job && job.qa;
+      if (!qa || !(job.cutout && job.cutout.status === "DONE")) return ["", ""];
+      if (qa.status === "QA_PENDING") return ["⏳ Chờ chấm QA" + (qa.retries ? ` (thử lại ${qa.retries}/3: ${qa.errorLabel || "lỗi"})` : ""), "bg-slate-100 text-slate-600"];
+      if (qa.status === "QA_PROCESSING") return ["🔎 Gemini đang chấm...", "bg-violet-100 text-violet-800"];
+      // No score after the retries: never counted as passed (no listing, not in the runs).
+      if (qa.status === "QA_ERROR") return [`⚠️ Không chấm được QA: ${qa.errorLabel || "lỗi"} — chưa có điểm`, "bg-slate-200 text-slate-700"];
+      const r = qa.result;
+      const sc = r.estimated ? `≈${r.score}` : r.score; // ≈: estimated from a prose verdict
+      const run = job.run || 1;
+      if (r.verdict === "PASS") return [`🟢 Đạt ${sc}` + (run > 1 ? ` · lượt ${run}/3` : ""), "bg-emerald-100 text-emerald-800"];
+      const tail = job.runsExhausted ? " · dừng sau 3/3 lượt" : run > 1 ? ` · lượt ${run}/3` : "";
+      if (r.verdict === "WARN") return [`🟡 Chưa đạt ${sc}${tail}`, "bg-amber-100 text-amber-800"];
+      return [`🔴 Không đạt ${sc}${tail}`, "bg-red-100 text-red-700"];
+    }
+
+    // ---- side-by-side comparison ----
+    const compare = { card: null, bg: "gray" };
+    const COMPARE_BG = { gray: "#808080", checker: null, white: "#ffffff", black: "#000000" };
+    function openCompare(card) {
+      compare.card = card;
+      const o = (card.job && card.job.options) || {};
+      $("cmp-holes").value = o.holes || "auto";
+      $("cmp-method").value = o.method || "chroma";
+      $("cmp-tolerance").value = o.tolerance || 26;
+      $("cmp-recut-msg").textContent = "";
+      $("compare").classList.remove("hidden");
+      $("compare").classList.add("flex");
+      renderCompare();
+    }
+    function closeCompare() {
+      compare.card = null;
+      $("compare").classList.add("hidden");
+      $("compare").classList.remove("flex");
+    }
+    function renderCompare() {
+      const card = compare.card;
+      if (!card || !card.job) return;
+      const job = card.job;
+      const final = job.cutout && job.cutout.final;
+      $("cmp-title").textContent = `#${card.index + 1} ${card.name}`;
+      $("cmp-mockup").src = job.image.url;
+      if (final && !$("cmp-design").src.endsWith(final.download_url)) $("cmp-design").src = final.download_url;
+      const box = $("cmp-design-box");
+      box.classList.toggle("checker", compare.bg === "checker");
+      box.style.background = COMPARE_BG[compare.bg] || "";
+      for (const b of document.querySelectorAll("[data-cmp-bg]")) {
+        b.classList.toggle("ring-2", b.dataset.cmpBg === compare.bg);
+      }
+      const [qaText, qaClass] = qaBadge(job);
+      $("cmp-badge").textContent = qaText || "Chưa chấm QA";
+      $("cmp-badge").className = `rounded-full px-3 py-1 text-sm font-semibold ${qaClass || "bg-slate-100 text-slate-600"}`;
+      const r = job.qa && job.qa.result;
+      $("cmp-summary").textContent = r ? r.summaryVi || "(Gemini không ghi tóm tắt)" :
+        job.qa && job.qa.status === "QA_ERROR" ? "Không chấm được: " + (job.qa.error || "") : "Gemini chưa chấm ảnh này.";
+      $("cmp-text").textContent = r ? r.textNote || "—" : "—";
+      $("cmp-visual").textContent = r ? r.visualNote || "—" : "—";
+      $("cmp-meta").textContent = final ? `${final.width}×${final.height} px · ${final.dpi} DPI` +
+        (r ? ` · Gemini: ${r.geminiStatus || "?"} ${r.score}/100` : "") : "";
+      $("cmp-download").href = final ? final.download_url : "#";
+      $("cmp-download").download = card.name.replace(/\.[^.]+$/, "") + ".png";
+      const runs = (job.runAttempts || []).filter((a) => a.qa && a.qa.result)
+        .map((a) => `lượt ${a.run || "?"}: ${a.qa.result.score} điểm`);
+      const prev = job.previousAttempt && job.previousAttempt.qa && job.previousAttempt.qa.result;
+      $("cmp-previous").textContent = runs.length
+        ? `Các lần tách khác (đang hiển thị lượt ${job.run || 1}${job.runsExhausted ? ", bản điểm cao nhất" : ""}): ${runs.join(" · ")}`
+        : prev ? `Lần tách trước bị chấm ${prev.score} điểm: ${prev.summaryVi || ""}` : "";
+      $("cmp-requeue").disabled = !(job.qa && ["QA_DONE", "QA_ERROR"].includes(job.qa.status));
+    }
+
+    async function retryCard(card) {
+      if (card.uploadError) {
+        card.uploadError = null;
+        renderCard(card);
+        await uploadOne(card);
+        return;
+      }
+      const res = await fetch(`/api/design-jobs/${card.job.jobId}/retry`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok) { card.job = data; renderCard(card); ensureBatchPoll(); wakeWorkers(); }
+      else showResult((data.error && data.error.message) || "Không chạy lại được.", "error");
+    }
+
+    // ---- waking the extension up -------------------------------------------
+    // content_webapp.js (the extension's script on this page) passes this on
+    // to the extension: it resumes (even if paused) and checks the queue now.
+    let extensionSeen = null; // {version} once the extension answers
+    function wakeWorkers() {
+      window.postMessage({ type: "POD_START_BATCH" }, location.origin);
+    }
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || !event.data) return;
+      if (event.data.type === "POD_EXTENSION_READY" || event.data.type === "POD_WORKERS_AWAKE") {
+        extensionSeen = { version: event.data.version };
+      }
+    });
+    window.postMessage({ type: "POD_PING" }, location.origin);
+
+    // ---- 📤 from a ChatGPT tab whose extension script was cut off by a reload --
+    // That tab opens this page and posts the image here (window.postMessage);
+    // the page sends it to the server for the job and answers POD_MANUAL_ACK.
+    // The tab repeats its message until answered: each image is sent once.
+    const MANUAL_ORIGIN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)$/;
+    const manualSent = new Map();
+    window.addEventListener("message", async (event) => {
+      const d = event.data;
+      if (!MANUAL_ORIGIN.test(event.origin) || !d || d.type !== "POD_MANUAL_IMAGE" || !d.jobId || !d.dataUrl) return;
+      const key = `${d.jobId}:${d.dataUrl.length}`;
+      if (!manualSent.has(key)) {
+        manualSent.set(key, (async () => {
+          try {
+            const res = await fetch("/api/extension/submit-result", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ jobId: d.jobId, workerId: d.workerId || null, image: d.dataUrl, text: d.text || null }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+            showResult(`📤 Đã nhận ảnh gửi tay từ tab ChatGPT cho job ${d.jobId.slice(0, 8)}…`, "success");
+            ensureBatchPoll();
+            return { ok: true };
+          } catch (err) {
+            showResult(`📤 Ảnh gửi tay từ tab ChatGPT không lưu được: ${err.message}`, "error");
+            return { ok: false, error: err.message };
+          }
+        })());
+      }
+      const reply = await manualSent.get(key);
+      event.source.postMessage({ type: "POD_MANUAL_ACK", jobId: d.jobId, ...reply }, event.origin);
+    });
+
+    // ---- start a batch ----
+    $("batch-start").addEventListener("click", startBatch);
+    $("pick-all").addEventListener("click", () => { for (const c of pickable()) picked.add(c.job.jobId); renderPick(); });
+    $("pick-none").addEventListener("click", () => { picked.clear(); renderPick(); });
+
+    async function startBatch() {
+      const files = batch.files.slice();
+      if (!files.length) return;
+      const btn = $("batch-start");
+      btn.disabled = true;
+      btn.dataset.busy = "1";
+      btn.textContent = "Đang tạo lô...";
+      hideResult();
+      let created;
+      try {
+        const res = await fetch("/api/batches", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ total: files.length, options: batchOptions(), autoRetryQaFail: $("qa-auto-retry").checked,
+            flow: currentFlow() }),
+        });
+        created = await res.json();
+        if (!res.ok) throw new Error((created.error && created.error.message) || "Lỗi tạo lô");
+      } catch (err) {
+        showResult("Không tạo được lô: " + err.message, "error");
+        delete btn.dataset.busy;
+        renderSelection();
+        return;
+      }
+      stopBatchPoll();
+      batch.id = created.batchId;
+      batch.info = created;
+      picked.clear();
+      $("batch-dashboard").dataset.batchFlow = created.flow || "";
+      batch.startedAt = Date.now();
+      batch.noWorkerSince = 0;
+      localStorage.setItem("podBatchId", batch.id);
+      $("batch-grid").innerHTML = "";
+      batch.cards = files.map((file, i) => {
+        const card = makeCard(i, file.name, URL.createObjectURL(file));
+        card.file = file;
+        renderCard(card);
+        return card;
+      });
+      $("batch-dashboard").classList.remove("hidden");
+      batch.files = [];
+      renderSelection();
+      btn.textContent = `Đang tải ảnh lên (0/${files.length})...`;
+      btn.disabled = true;
+      ensureBatchPoll();
+
+      // Upload 5 at a time: the server resizes each to 1500 px / JPEG 88%.
+      let uploaded = 0;
+      for (let i = 0; i < batch.cards.length; i += UPLOAD_CHUNK) {
+        await Promise.all(batch.cards.slice(i, i + UPLOAD_CHUNK).map(async (card) => {
+          await uploadOne(card);
+          uploaded++;
+          btn.textContent = `Đang tải ảnh lên (${uploaded}/${files.length})...`;
+        }));
+        wakeWorkers(); // the first images can start while the rest upload
+      }
+      delete btn.dataset.busy;
+      renderSelection();
+      const failed = batch.cards.filter((c) => c.uploadError).length;
+      if (failed) showResult(`${failed} ảnh tải lên lỗi — bấm "Chạy lại" trên ảnh đó.`, "error");
+      else hideResult();
+    }
+
+    async function uploadOne(card) {
+      const form = new FormData();
+      form.append("file", card.file);
+      form.append("batch_id", batch.id);
+      form.append("index", String(card.index));
+      try {
+        const res = await fetch("/api/design-jobs", { method: "POST", body: form });
+        const job = await res.json();
+        if (!res.ok) throw new Error((job.error && job.error.message) || `HTTP ${res.status}`);
+        card.job = job;
+        card.file = null; // the server has it now: free the browser's memory
+      } catch (err) {
+        card.uploadError = err.message;
+      }
+      renderCard(card);
+    }
+
+    // ---- polling ----
+    function stopBatchPoll() {
+      if (batch.poll) clearTimeout(batch.poll);
+      batch.poll = null;
+    }
+    function ensureBatchPoll() {
+      if (!batch.poll && batch.id) batch.poll = setTimeout(pollBatch, 300);
+    }
+
+    async function pollBatch() {
+      batch.poll = null;
+      if (!batch.id) return;
+      let delay = 2000;
+      try {
+        const res = await fetch(`/api/batches/${batch.id}`);
+        if (res.status === 404) {
+          localStorage.removeItem("podBatchId");
+          batch.id = null;
+          return;
+        }
+        const data = await res.json();
+        applyBatch(data);
+        const c = data.counts;
+        const q = data.qaCounts || {};
+        const busy = c.PENDING + c.PROCESSING + c.CUTOUT + (q.QA_PENDING || 0) + (q.QA_PROCESSING || 0) > 0 ||
+          (window.PodListing && PodListing.busy(data)) ||
+          batch.cards.some((k) => !k.job && !k.uploadError);
+        if (!busy) delay = 6000;
+        const ls = data.jobs.flatMap((j) => j.listings || []);
+        const waiting = data.batch.flow === "scrape" // Data cào: listings wait for a ChatGPT tab
+          ? ls.some((l) => l.status === "PENDING") && !ls.some((l) => l.status === "PROCESSING")
+          : c.PENDING > 0 && c.PROCESSING === 0;
+        if (waiting) await checkWorkers(data.workers);
+        else { batch.noWorkerSince = 0; $("batch-warning").classList.add("hidden"); }
+      } catch (_) { /* server restarting — retry */ }
+      if (batch.id) batch.poll = setTimeout(pollBatch, delay);
+    }
+
+    function applyBatch(data) {
+      batch.info = data.batch; // listing.js reads the phase (Pha 1 runs / Pha 2 listings)
+      const scrapeBatch = data.batch.flow === "scrape";
+      $("batch-dashboard").dataset.batchFlow = data.batch.flow || "";
+      $("flow-badge").textContent = { auto: "⚡ Auto-Listing", studio: "🎨 Custom Studio", scrape: "📦 Listing từ Data cào" }[data.batch.flow]
+        || (data.batch.autoListingOnPass ? "⚡ Auto-Listing" : "🎨 Custom Studio");
+      const byId = new Map(data.jobs.map((j) => [j.jobId, j]));
+      // Rebuild the grid when the page was reloaded (cards come from the server).
+      if (!batch.cards.length && data.jobs.length) {
+        $("batch-grid").innerHTML = "";
+        batch.cards = data.jobs.map((job) => {
+          const card = makeCard(job.index || 0, job.image.filename || "ảnh", job.image.url);
+          card.job = job;
+          return card;
+        });
+        batch.startedAt = Date.parse(data.batch.createdAt);
+        // Restored batch: its settings, except that a batch made before
+        // Chroma-Key existed does not switch new batches back to white.
+        setBatchOptions({ ...data.batch.options,
+          method: data.batch.options.method === "design" ? "chroma" : data.batch.options.method });
+        setFlow(data.batch.flow || (data.batch.autoListingOnPass ? "auto" : "studio"), false);
+        $("batch-dashboard").classList.remove("hidden");
+      }
+      for (const card of batch.cards) {
+        if (card.job && byId.has(card.job.jobId)) card.job = byId.get(card.job.jobId);
+        renderCard(card);
+      }
+      const c = data.counts;
+      const total = data.batch.total;
+      $("cnt-pending").textContent = c.PENDING + batch.cards.filter((k) => !k.job && !k.uploadError).length;
+      $("cnt-processing").textContent = c.PROCESSING;
+      $("cnt-cutout").textContent = c.CUTOUT;
+      $("cnt-done").textContent = c.COMPLETED;
+      $("cnt-failed").textContent = c.FAILED + batch.cards.filter((k) => k.uploadError).length +
+        data.jobs.filter((j) => j.status === "COMPLETED" && j.cutout && j.cutout.status === "FAILED").length;
+      let finished = c.COMPLETED;
+      if (scrapeBatch) {
+        // Data cào: progress = listings made; Chờ / Lỗi count listings.
+        const ls = data.jobs.map((j) => (j.listings || []).find((l) => l.kind === "LISTING_SCRAPE")).filter(Boolean);
+        finished = ls.filter((l) => l.status === "COMPLETED" && l.result).length;
+        $("cnt-pending").textContent = ls.filter((l) => l.status === "PENDING" || l.status === "PROCESSING").length +
+          batch.cards.filter((k) => !k.job && !k.uploadError).length;
+        $("cnt-failed").textContent = ls.filter((l) => l.status === "FAILED").length + batch.cards.filter((k) => k.uploadError).length;
+        $("qa-error-wrap").classList.add("hidden");
+      }
+      $("batch-progress").style.width = `${Math.round((100 * finished) / Math.max(total, 1))}%`;
+      const mins = Math.floor((Date.now() - batch.startedAt) / 60000);
+      const secs = Math.floor((Date.now() - batch.startedAt) / 1000) % 60;
+      $("batch-elapsed").textContent = `${finished}/${total} · ${mins}:${String(secs).padStart(2, "0")}`;
+      const done = data.jobs.filter((j) => j.status === "COMPLETED" && j.cutout && j.cutout.status === "DONE").length;
+      const zip = $("batch-zip");
+      zip.href = `/api/batches/${batch.id}/zip`;
+      zip.textContent = `PNG trong suốt (${done})`;
+      zip.classList.toggle("pointer-events-none", done === 0);
+      zip.classList.toggle("bg-slate-300", done === 0);
+      zip.classList.toggle("bg-emerald-600", done > 0);
+      const q = data.qaCounts || {};
+      $("qa-pending").textContent = q.QA_PENDING || 0;
+      $("qa-processing").textContent = q.QA_PROCESSING || 0;
+      $("qa-pass").textContent = q.PASS || 0;
+      $("qa-warn").textContent = q.WARN || 0;
+      $("qa-fail").textContent = q.FAIL || 0;
+      $("qa-error").textContent = q.QA_ERROR || 0;
+      $("qa-error-wrap").classList.toggle("hidden", !q.QA_ERROR || scrapeBatch);
+      renderRun(data);
+      const passed = q.PASS || 0;
+      const zipPassed = $("batch-zip-passed");
+      zipPassed.href = `/api/batches/${batch.id}/zip?only=passed`;
+      zipPassed.textContent = `Chỉ Đạt chuẩn (${passed})`;
+      zipPassed.classList.toggle("pointer-events-none", passed === 0);
+      zipPassed.classList.toggle("bg-slate-300", passed === 0);
+      zipPassed.classList.toggle("bg-emerald-700", passed > 0);
+      if (window.PodListing) PodListing.applyBatch(data);
+      renderPick();
+      const qaWorkers = data.qaWorkers || [];
+      $("batch-qa-workers").textContent = qaWorkers.length
+        ? `· 🧪 ${qaWorkers.length} tab Gemini (${qaWorkers.filter((w) => w.jobId).length} đang chấm)`
+        : (q.QA_PENDING ? "· 🧪 Đang mở tab Gemini..." : "");
+      $("batch-workers").textContent = data.workers.length
+        ? `🤖 ${data.workers.length} tab ChatGPT (${data.workers.filter((w) => w.jobId).length} đang chạy)`
+        : "🤖 Chưa có tab ChatGPT nào kết nối.";
+    }
+
+    // Why nothing is being processed: extension paused, tabs not ready, or
+    // only an old build (< 2.0, which gets no jobs) is polling.
+    async function checkWorkers(workers) {
+      if (workers.length) { batch.noWorkerSince = 0; $("batch-warning").classList.add("hidden"); return; }
+      if (!batch.noWorkerSince) { batch.noWorkerSince = Date.now(); wakeWorkers(); }
+      if (Date.now() - batch.noWorkerSince < 8000) return;
+      let status = { profiles: [], legacy: null };
+      try { status = await (await fetch("/api/extension/status")).json(); } catch (_) { /* ignore */ }
+      const current = (status.profiles || []).filter((p) => versionAtLeast(p.version, 2));
+      const lines = [];
+      if (current.some((p) => p.running)) {
+        lines.push("⚠️ Extension v" + current[0].version + " đang chạy nhưng các tab ChatGPT chưa nhận việc — " +
+          "kiểm tra tab ChatGPT đã mở và đã đăng nhập chưa, hoặc một profile Chrome khác đang giữ quyền chạy (xem popup Extension).");
+      } else if (current.length) {
+        lines.push("⏸ Extension v" + current[0].version + " đang TẠM DỪNG và chưa tự chạy lại — tải lại trang này " +
+          "(Cmd + R) hoặc mở popup Extension và bấm “▶ Tiếp tục”.");
+      } else if (!extensionSeen) {
+        lines.push("⚠️ Trang này không thấy Extension “POD Extractor – ChatGPT Worker” v2.2.0+. Vào chrome://extensions, " +
+          "bấm ⟳ trên thẻ POD Extractor, rồi tải lại trang này (Cmd + R).");
+      } else {
+        lines.push("⚠️ Chưa thấy Extension v2.0.0+ nào kết nối. Mở popup Extension “POD Extractor – ChatGPT Worker”, " +
+          "kiểm tra Web App URL là " + location.origin + " rồi bấm “▶ Bắt đầu chạy lô”.");
+      }
+      if (status.legacy) {
+        lines.push("Ngoài ra vẫn còn một extension bản cũ (v" + status.legacy.version + ") đang hỏi việc từ " +
+          browserName(status.legacy.userAgent) + " — đó là code cũ còn chạy trong bộ nhớ của một profile Chrome chưa được tải lại. " +
+          "Cách sửa chắc chắn: thoát hẳn Chrome (Cmd + Q) rồi mở lại; hoặc vào chrome://extensions ở TỪNG profile Chrome " +
+          "và bấm ⟳ trên thẻ POD Extractor. Bản cũ không nhận việc nên không ảnh hưởng kết quả.");
+      }
+      $("batch-warning").textContent = lines.join(" ");
+      $("batch-warning").classList.remove("hidden");
+    }
+
+    function versionAtLeast(version, major) {
+      return parseInt(String(version || "0").split(".")[0], 10) >= major;
+    }
+    // Lượt chạy 1/3 → 2/3 → 3/3: photos QA did not pass (<= 90) are redone after each whole run.
+    function renderRun(data) {
+      const b = data.batch;
+      const el = $("batch-run");
+      if (!b.maxRuns) { el.classList.add("hidden"); return; } // batch made before runs existed
+      const notPassed = data.jobs.filter((j) => j.qa && j.qa.status === "QA_DONE" && j.qa.result.verdict !== "PASS").length;
+      let text, cls;
+      const pha2 = b.flow === "auto" ? " → Pha 2: tạo Listing" : "";
+      if (b.runsDone) {
+        text = notPassed ? `⏹ Pha 1 dừng sau lượt ${b.run}/${b.maxRuns} · ${notPassed} ảnh chưa đạt${pha2}`
+          : `✅ Pha 1 xong ở lượt ${b.run}/${b.maxRuns} · tất cả đạt${pha2}`;
+        cls = notPassed ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800";
+      } else {
+        const left = data.jobs.filter((j) => !(j.qa && ["QA_DONE", "QA_ERROR"].includes(j.qa.status)) && j.status !== "FAILED").length;
+        text = `🔁 Pha 1 · Lượt chạy ${b.run}/${b.maxRuns}` + (left ? ` · còn ${left} ảnh đang tách/chấm` : "");
+        cls = "bg-indigo-100 text-indigo-800";
+      }
+      el.textContent = text;
+      el.className = `ml-auto rounded-full px-2.5 py-1 font-semibold ${cls}`;
+    }
+    function browserName(ua) {
+      ua = ua || "";
+      const m = ua.match(/(Edg|OPR|Brave|Chrome)\/(\d+)/);
+      const name = m ? { Edg: "Edge", OPR: "Opera", Brave: "Brave", Chrome: "Chrome" }[m[1]] + " " + m[2] : "một trình duyệt";
+      return name + (/Mac OS X/.test(ua) ? " trên Mac" : /Windows/.test(ua) ? " trên Windows" : "");
+    }
+
+    $("qa-auto-retry").checked = true; // Lượt chạy are always on (an old batch's "off" never carries over)
+    $("qa-auto-retry").addEventListener("change", async () => {
+      localStorage.setItem("podQaAutoRetryRuns", $("qa-auto-retry").checked ? "1" : "0");
+      if (!batch.id) return;
+      await fetch(`/api/batches/${batch.id}/qa-settings`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoRetryQaFail: $("qa-auto-retry").checked }),
+      });
+    });
+    // ---- the two flows: ⚡ Auto-Listing / 🎨 Design & Custom Studio ----
+    // The switch sets the flow of the next upload and of the batch on screen.
+    // "scrape" = mode "Tạo listing dựa trên Data cào" (the auto/studio switch is for the design mode).
+    function currentFlow() { const f = document.body.dataset.flow; return f === "studio" || f === "scrape" ? f : "auto"; }
+    function setFlow(flow, save = true) {
+      flow = flow === "studio" || flow === "scrape" ? flow : "auto";
+      document.body.dataset.flow = flow;
+      const radio = document.querySelector(`input[name="mode"][value="${flow === "scrape" ? "scrape-listing" : "chatgpt-batch"}"]`);
+      if (radio) radio.checked = true;
+      if (save) localStorage.setItem("podMode", flow === "scrape" ? "scrape-listing" : "chatgpt-batch");
+      if (save && flow !== "scrape") localStorage.setItem("podFlow", flow);
+      for (const b of document.querySelectorAll(".flow-btn")) {
+        const on = b.dataset.flow === flow;
+        b.classList.toggle("bg-white", on);
+        b.classList.toggle("shadow", on);
+        b.classList.toggle("text-slate-900", on);
+        b.classList.toggle("text-slate-500", !on);
+      }
+      if (!batch.info) $("flow-badge").textContent = { auto: "⚡ Auto-Listing", studio: "🎨 Custom Studio", scrape: "📦 Listing từ Data cào" }[flow];
+      $("batch-start").textContent = batch.files.length ? `${startLabel(flow)} (${batch.files.length} ảnh)` : "Bắt đầu";
+      if (window.PodListing) PodListing.setFlow(flow);
+    }
+    for (const b of document.querySelectorAll(".flow-btn")) {
+      b.addEventListener("click", async () => {
+        if (b.dataset.flow === currentFlow()) return;
+        setFlow(b.dataset.flow);
+        if (!batch.id || (batch.info && batch.info.flow === "scrape")) return; // a Data cào batch stays as it is
+        const res = await fetch(`/api/batches/${batch.id}/listing-settings`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ flow: currentFlow() }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.queued) { wakeWorkers(); ensureBatchPoll(); }
+      });
+    }
+    setFlow(localStorage.getItem("podMode") === "scrape-listing" ? "scrape" : localStorage.getItem("podFlow") || "auto", false);
+    // The mode cards choose the next upload; the batch on screen keeps its own mode.
+    for (const r of document.querySelectorAll('input[name="mode"]')) {
+      r.addEventListener("change", () => setFlow(r.value === "scrape-listing" ? "scrape" : localStorage.getItem("podFlow") || "auto"));
+    }
+    $("cmp-close").addEventListener("click", closeCompare);
+    $("compare").addEventListener("click", (e) => { if (e.target === $("compare")) closeCompare(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCompare(); });
+    for (const b of document.querySelectorAll("[data-cmp-bg]")) {
+      b.addEventListener("click", () => { compare.bg = b.dataset.cmpBg; renderCompare(); });
+    }
+    $("cmp-recut").addEventListener("click", async () => {
+      const card = compare.card;
+      if (!card) return;
+      const btn = $("cmp-recut");
+      btn.disabled = true;
+      $("cmp-recut-msg").textContent = "Đang tách nền lại...";
+      try {
+        const res = await fetch(`/api/design-jobs/${card.job.jobId}/cutout`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method: $("cmp-method").value, holes: $("cmp-holes").value, tolerance: parseInt($("cmp-tolerance").value, 10) || 26 }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error((data.error && data.error.message) || "lỗi");
+        card.job = data;
+        renderCard(card);
+        $("cmp-recut-msg").textContent = "✓ Xong — Gemini sẽ chấm lại ảnh này.";
+        ensureBatchPoll();
+      } catch (err) {
+        $("cmp-recut-msg").textContent = "Không tách lại được: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $("cmp-requeue").addEventListener("click", async () => {
+      const card = compare.card;
+      if (!card) return;
+      const res = await fetch(`/api/design-jobs/${card.job.jobId}/qa-retry`, { method: "POST" });
+      if (res.ok) { card.job = await res.json(); renderCard(card); ensureBatchPoll(); }
+    });
+
+    $("batch-retry-failed").addEventListener("click", async () => {
+      if (!batch.id) return;
+      for (const card of batch.cards.filter((k) => k.uploadError)) await retryCard(card);
+      const res = await fetch(`/api/batches/${batch.id}/retry-failed`, { method: "POST" });
+      const data = await res.json();
+      wakeWorkers();
+      showResult(`Đã đưa ${data.retried} ảnh lỗi vào hàng đợi lại` +
+        (data.reprocessed ? `, tách nền lại ${data.reprocessed} ảnh.` : "."), "success");
+      ensureBatchPoll();
+    });
+
+    $("batch-reprocess").addEventListener("click", async () => {
+      if (!batch.id) return;
+      const res = await fetch(`/api/batches/${batch.id}/reprocess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ options: batchOptions() }),
+      });
+      const data = await res.json();
+      if (!res.ok) return showResult((data.error && data.error.message) || "Lỗi.", "error");
+      showResult(`Đang tách nền + hậu kỳ lại ${data.reprocessing} ảnh đã xong với thông số mới; ảnh còn lại sẽ dùng thông số này.`, "success");
+      ensureBatchPoll();
+    });
+
+    // After a page reload: keep following the last batch.
+    function restoreBatch() {
+      if (batch.id) return ensureBatchPoll();
+      const saved = localStorage.getItem("podBatchId");
+      if (saved && /^[0-9a-f]{32}$/.test(saved)) {
+        batch.id = saved;
+        ensureBatchPoll();
+      }
+    }
+
+    // ---- Result helpers -------------------------------------------------
+    function showResult(msg, kind) {
+      const box = $("result");
+      const styles = {
+        success: "border-emerald-300 bg-emerald-50 text-emerald-700",
+        error: "border-red-300 bg-red-50 text-red-700",
+        info: "border-indigo-300 bg-indigo-50 text-indigo-700",
+      };
+      box.className = "mt-6 rounded-xl border p-4 text-sm " + (styles[kind] || styles.info);
+      box.textContent = msg;
+      box.classList.remove("hidden");
+    }
+    function hideResult() { $("result").classList.add("hidden"); }
+
+    // The batch flow is the default (and only) mode: follow the last batch at once.
+    restoreBatch();
+  </script>
+  <script src="/assets/listing.js?v=2.12.0"></script>
+</body>
+</html>

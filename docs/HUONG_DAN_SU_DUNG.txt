@@ -1,0 +1,215 @@
+======================================================================
+POD EXTRACTOR AI — HƯỚNG DẪN SỬ DỤNG (Giai đoạn 1–2, hậu kỳ Mode A
+& Mode B trích xuất họa tiết bằng AI)
+======================================================================
+
+1. YÊU CẦU HỆ THỐNG
+----------------------------------------------------------------------
+- Windows 10 / 11, Python 3.11+ (đã kiểm thử với 3.13.3 64-bit).
+- RAM: tối thiểu 4 GB trống cho isnet-general-use; 8 GB trống trở lên
+  khuyến nghị cho birefnet-general (model 927 MB, đầu vào 1024x1024).
+- GPU NVIDIA là tùy chọn. Không có GPU vẫn chạy CPU bình thường.
+- Dung lượng đĩa: ~200 MB cho ISNet, ~1 GB cho BiRefNet (cache model).
+- Không cần PyTorch. Không cần Node.js.
+
+2. CÀI ĐẶT VÀ CHẠY
+----------------------------------------------------------------------
+Cách nhanh nhất: nhấp đúp scripts/start_studio.bat.
+Lần đầu script tạo .venv, cài thư viện (gồm rembg + onnxruntime) và mở
+http://127.0.0.1:8100
+
+Chạy thủ công:
+  python -m venv .venv
+  .venv\Scripts\activate
+  pip install -r requirements.txt
+  python -m uvicorn pod_studio.main:app --host 127.0.0.1 --port 8100
+
+Lần tách nền ĐẦU TIÊN sẽ tải model ONNX:
+  isnet-general-use : ~170 MB (mặc định, nhanh)
+  birefnet-general  : ~927 MB (chất lượng cao, chậm trên CPU)
+Model được lưu tại storage\models\<tên-model>\ và không tải lại.
+
+3. DÙNG GPU NVIDIA (TÙY CHỌN)
+----------------------------------------------------------------------
+1. Gỡ onnxruntime CPU trong venv:
+     .venv\Scripts\python.exe -m pip uninstall -y onnxruntime
+2. Cài bản GPU khớp CUDA/cuDNN đã có trên máy:
+     .venv\Scripts\python.exe -m pip install "onnxruntime-gpu>=1.20,<2"
+3. Sửa requirements.txt: thay dòng "rembg[cpu]==2.0.89" bằng
+     rembg==2.0.89
+     onnxruntime-gpu>=1.20,<2
+   (nếu không sửa, scripts/start_studio.bat sẽ cài lại bản CPU mỗi lần chạy.)
+4. Kiểm tra: GET /api/models/local → runtime.available phải có
+   "CUDAExecutionProvider" và kết quả trả device="cuda".
+Nếu thiếu thư viện CUDA/cuDNN, engine tự fallback CPU và ghi cảnh báo
+vào log; API vẫn hoạt động.
+
+4. SỬ DỤNG MODE A — TÁCH NỀN + HẬU KỲ XUẤT FILE IN
+----------------------------------------------------------------------
+Cách 1 — Giao diện web (khuyến nghị), 3 bước tại http://127.0.0.1:8100:
+  1. Chọn "Tách nền (Mode A)" và tải ảnh lên.
+  2. Bấm "Tách nền với AI" — chờ engine chạy xong, xem ảnh cắt nền.
+  3. Mục "Hậu kỳ & xuất file in" hiện ra: chỉnh auto-crop + đệm,
+     khử viền trắng/đen, làm mượt cạnh, xói nhẹ viền 0-5 px, chọn
+     khổ canvas (giữ gốc / 3600x4800 / 4500x5400 / tùy chọn) rồi bấm
+     "Xuất PNG in 300 DPI" và tải file về.
+
+Cách 2 — API. Tách nền một ảnh:
+  curl -X POST http://127.0.0.1:8100/api/extract/local ^
+       -F "file=@ao.png;type=image/png" ^
+       -F "model=isnet-general-use"
+
+Kết quả JSON gồm: model, device (cpu/cuda), model_cached,
+processing_time_ms, input/output width-height, alpha_min, alpha_max,
+transparent_ratio, job_id và download_url.
+
+Hậu kỳ ảnh đã tách nền (dùng job_id vừa nhận):
+  curl -X POST http://127.0.0.1:8100/api/process/post ^
+       -F "job_id=<job_id>" ^
+       -F "auto_crop=true" -F "crop_padding=24" ^
+       -F "defringe=true" -F "erosion_px=0" -F "edge_refine=true" ^
+       -F "preset=3600x4800" -F "canvas_padding=0"
+
+Nguồn ảnh nhận MỘT TRONG BA: "file" (upload PNG RGBA), "job_id"
+(kết quả /api/extract/local) hoặc "path" (đường dẫn PNG nằm trong
+storage\output). Tham số hậu kỳ đều tùy chọn; preset có thể là
+original (mặc định, giữ kích thước) / 3600x4800 / 4500x5400 / custom
+(kèm width & height). JSON trả về gồm crop_box, defringe_applied,
+erosion_px, edge_refined, canvas, alpha, dpi (300, đã xác minh),
+thời gian xử lý, job_id mới và download_url.
+
+Tải PNG kết quả:
+  curl -o ket-qua.png http://127.0.0.1:8100/api/extract/local/<job_id>/result
+  curl -o file-in.png http://127.0.0.1:8100/api/process/post/<job_id>/result
+
+Xem model và runtime:
+  curl http://127.0.0.1:8100/api/models/local
+
+Swagger UI: http://127.0.0.1:8100/docs
+
+Lưu ý: tách nền nhận PNG/JPEG/WEBP, tối đa 25 MB, cạnh 16–8000 px,
+tối đa 36 megapixel. Post-process chỉ nhận PNG có kênh alpha; ảnh
+đầu ra luôn PNG RGBA 300 DPI.
+
+4b. SỬ DỤNG MODE B — TRÍCH XUẤT HỌA TIẾT BẰNG AI (CẦN INTERNET)
+----------------------------------------------------------------------
+Mode B dùng AI đám mây (OpenAI hoặc Google Gemini) để dựng lại họa tiết
+in trên áo thành hình phẳng 2D nền trắng, sau đó tự tách nền local và
+xuất file in giống Mode A. Cần API key riêng của bạn:
+
+Cách 1 — Giao diện web:
+  1. Chọn "Trích xuất họa tiết (Mode B)" và tải ảnh mockup áo
+     (PNG/JPG/WebP — BMP không hỗ trợ).
+  2. Trong panel "Tùy chọn Mode B": chọn provider (OpenAI hoặc Gemini),
+     dán API key, tuỳ ý nhập model khác và gợi ý prompt
+     (VD: "giữ nguyên dòng chữ SUMMER 2026").
+  3. Bấm "Trích xuất họa tiết với AI" — chờ 10–60 giây. Kết quả hiện
+     ảnh phẳng (đối chiếu) và ảnh đã tách nền; mục hậu kỳ dùng chung
+     như Mode A để xuất PNG 300 DPI.
+
+API key chỉ được dùng trong phiên đó: không lưu disk, không ghi log,
+không lưu localStorage. Xoá trang web là key biến mất.
+
+Cách 2 — API:
+  curl -X POST http://127.0.0.1:8100/api/extract/mode-b ^
+       -F "file=@mockup.png;type=image/png" ^
+       -F "provider=openai" ^
+       -F "api_key=sk-..." ^
+       -F "model=gpt-image-1" ^
+       -F "prompt_hint=giu nguyen dong chu SUMMER 2026" ^
+       -F "local_model=isnet-general-use"
+
+JSON trả về gồm job_id (ảnh đã tách nền) và flat_job_id (ảnh phẳng
+nền trắng để đối chiếu), mỗi cái có download_url; hỗ trợ provider
+"openai" (gpt-image-1) và "gemini" (gemini-2.5-flash-image), cho phép
+nhập model tùy ý. Xuất 300 DPI: POST /api/process/post với job_id
+của ảnh đã tách nền — giống hệt Mode A.
+
+Lỗi hay gặp của Mode B: 401 ai_auth_failed (sai key), 429
+ai_quota_exceeded (hết hạn mức tài khoản AI), 422 ai_safety_blocked
+(ảnh/prompt vi phạm chính sách nội dung của provider), 504 ai_timeout
+(provider chậm — thử lại hoặc tăng POD_AI_TIMEOUT_SECONDS), 502
+ai_provider_error / ai_invalid_response (provider lỗi hoặc sai tên
+model — kiểm tra lại tên model).
+
+5. ĐỊA CHỈ VÀ THƯ MỤC
+----------------------------------------------------------------------
+- Giao diện web      : http://127.0.0.1:8100
+- Health check       : http://127.0.0.1:8100/api/health
+- API tách nền       : POST http://127.0.0.1:8100/api/extract/local
+- API Mode B         : POST http://127.0.0.1:8100/api/extract/mode-b
+- API hậu kỳ         : POST http://127.0.0.1:8100/api/process/post
+- Danh sách model    : http://127.0.0.1:8100/api/models/local
+
+- storage\temp     : file tải lên tạm (xoá ngay sau mỗi request)
+- storage\output   : PNG kết quả (tên = job_id, gồm cả file hậu kỳ)
+- storage\models   : cache ONNX theo từng model
+- storage\logs     : app.log xoay vòng 5 MB × 3
+
+6. CẤU HÌNH (tùy chọn, file .env ở thư mục gốc)
+----------------------------------------------------------------------
+  POD_PORT=9000
+  POD_MAX_UPLOAD_MB=50
+  POD_DEFAULT_LOCAL_MODEL=birefnet-general
+  POD_MAX_IMAGE_DIMENSION=10000
+  POD_MAX_IMAGE_PIXELS=50000000
+  POD_LOG_LEVEL=DEBUG
+
+Riêng Mode B (giá trị mặc định đã dùng được ngay):
+  POD_AI_DEFAULT_PROVIDER=openai
+  POD_AI_DEFAULT_OPENAI_MODEL=gpt-image-1
+  POD_AI_DEFAULT_GEMINI_MODEL=gemini-2.5-flash-image
+  POD_AI_TIMEOUT_SECONDS=180
+  POD_MAX_PROMPT_HINT_CHARS=500
+  (KHÔNG đặt API key trong .env — key được truyền theo từng request.)
+
+7. KIỂM THỬ
+----------------------------------------------------------------------
+  .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+  .venv\Scripts\python.exe -m pytest tests -q
+
+Bộ test dùng ảnh tổng hợp thật (không mock xử lý ảnh): nền trơn, nền
+phức tạp, artwork nhiều chi tiết, chữ nhỏ 1-2 px, viền trắng/đen, ảnh
+nền trong suốt, ảnh lớn, preset canvas 3600x4800 / 4500x5400 / custom;
+kiểm tra kênh alpha RGBA, metadata 300 DPI bằng Pillow, toàn bộ tham
+số hậu kỳ và endpoint /api/process/post (đủ nguồn, sai tham số, ảnh
+hỏng), cùng test end-to-end tách nền rồi hậu kỳ.
+
+Test Mode B mock toàn bộ lượt gọi OpenAI/Gemini bằng httpx.MockTransport
+— không gọi API thật, không tốn tiền, không cần key: full chain 2
+provider, ánh xạ lỗi (401/429/safety/timeout/502), validate đầu vào,
+dọn dẹp file tạm, và kiểm chứng API key không bao giờ xuất hiện trong
+log hay response.
+
+Chạy thêm test BiRefNet (tải ~927 MB, chậm trên CPU):
+  set POD_TEST_BIREFNET=1
+  .venv\Scripts\python.exe -m pytest tests -q
+
+8. XỬ LÝ SỰ CỐ
+----------------------------------------------------------------------
+- Lần đầu chạy lâu: đang tải model (~170 MB hoặc ~927 MB). Chờ đến khi
+  log ghi "Model ... ready".
+- Lỗi 507 insufficient_memory: không đủ RAM, thường do birefnet-general.
+  Dùng isnet-general-use, đóng bớt ứng dụng, hoặc giảm kích thước ảnh.
+- Lỗi 500 model_load_failed: file model hỏng hoặc tải dở. Xoá thư mục
+  storage\models\<model> rồi chạy lại để tải mới.
+- device="cpu" dù đã cài GPU: kiểm tra CUDA/cuDNN khớp phiên bản
+  onnxruntime-gpu; xem cảnh báo trong storage\logs\app.log.
+- "python is not recognized": cài Python và tick "Add Python to PATH".
+- Cổng 8100 bị chiếm: đặt POD_PORT=8101 trong .env (và sửa Web App URL trong popup extension).
+- Cài thư viện lỗi: xem chi tiết bằng
+  .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+9. PHẠM VI GIAI ĐOẠN
+----------------------------------------------------------------------
+Đã có: tách nền local (Mode A) với isnet-general-use và
+birefnet-general, cache model, tái sử dụng session, fallback GPU→CPU,
+API trả metadata đầy đủ, PNG RGBA đúng kích thước; hậu kỳ đầy đủ
+(auto-crop, khử viền, xói 0-5 px, làm mượt cạnh, preset canvas
+3600x4800 / 4500x5400 / custom, xuất PNG 300 DPI) qua API
+/api/process/post và giao diện 3 bước; Mode B trích xuất họa tiết
+bằng AI (OpenAI gpt-image-1 / Gemini gemini-2.5-flash-image, API key
+truyền theo request) — AI dựng hình phẳng nền trắng, tách nền local,
+xuất 300 DPI qua hậu kỳ dùng chung.
+Chưa có: Bulk Processing (xử lý hàng loạt), hàng đợi job, dọn dẹp
+định kỳ storage\output.

@@ -1,0 +1,34 @@
+# Môi trường Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Cấu hình riêng từng máy (chỉ commit .env.example)
+.env
+.env.*
+!.env.example
+
+# Dữ liệu runtime: ảnh upload, Design, Listing, log, model AI tải về
+storage/
+*.log
+*.onnx
+*.bin
+*.safetensors
+
+# File tạm / ảnh test / output
+tmp/
+temp/
+output/
+*.tmp
+*.zip
+
+# Hệ điều hành / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
