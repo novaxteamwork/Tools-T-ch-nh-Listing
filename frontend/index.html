@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>POD Extractor AI</title>
+  <title>POD Design Extractor</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body { font-family: "Segoe UI", system-ui, sans-serif; }
@@ -16,10 +16,6 @@
       background-position: 0 0, 6px 6px;
     }
   </style>
-  <style>
-    body[data-flow="scrape"] .design-only { display: none; }
-    #batch-dashboard[data-batch-flow="scrape"] .dash-design { display: none; }
-  </style>
 </head>
 <body class="h-full bg-slate-50 text-slate-800">
   <div class="mx-auto max-w-5xl px-6 py-10">
@@ -29,46 +25,19 @@
       <div class="flex items-center gap-3">
         <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">P</div>
         <div>
-          <h1 class="text-xl font-bold">POD Extractor AI</h1>
-          <p class="text-sm text-slate-500">Tool tạo Listing bằng AI (ChatGPT)</p>
+          <h1 class="text-xl font-bold">POD Design Extractor</h1>
+          <p class="text-sm text-slate-500">Tách Design hàng loạt cho Designer · ChatGPT tách · Gemini chấm QA · tải PNG trong suốt 300 DPI</p>
         </div>
       </div>
-      <span id="phase-badge" class="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-700">Giai đoạn 4</span>
     </header>
 
     <!-- Main card -->
     <main class="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-      <!-- Mode selection -->
-      <h2 class="mb-4 font-semibold">1. Chọn chế độ xử lý</h2>
-      <div id="mode-list" class="mb-8 grid gap-4">
-        <!-- Jobs go through /api/batches + the Chrome extension. -->
-        <label class="cursor-pointer rounded-xl border-2 border-slate-200 p-5 transition hover:border-emerald-300 has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
-          <input type="radio" name="mode" value="chatgpt-batch" checked class="sr-only" />
-          <div class="mb-1 font-semibold">Tách Design qua ChatGPT (hàng loạt)</div>
-          <div class="text-sm text-slate-500">Tối đa 100 ảnh/lần. Extension Chrome chạy nhiều tab ChatGPT song song, kết quả tự về, tách nền giữ nguyên chữ và xuất PNG trong suốt.</div>
-        </label>
-        <label class="cursor-pointer rounded-xl border-2 border-slate-200 p-5 transition hover:border-sky-300 has-[:checked]:border-sky-500 has-[:checked]:bg-sky-50">
-          <input type="radio" name="mode" value="scrape-listing" class="sr-only" />
-          <div class="mb-1 font-semibold">📦 Tạo listing dựa trên Data cào</div>
-          <div class="text-sm text-slate-500">1 ảnh sản phẩm upload → 1 Listing tương tự (Mockup, Title, 3 Tags, Description). Bỏ qua tách Design và chấm QA — ChatGPT phân tích thẳng ảnh sản phẩm.</div>
-        </label>
-      </div>
+      <h2 class="mb-1 font-semibold">Tách Design qua ChatGPT (hàng loạt)</h2>
+      <p class="mb-4 text-sm text-slate-500">Upload ảnh mẫu → ChatGPT tách Design (1 tab) → tách nền → Gemini chấm QA (Đạt &gt; 90, tự chạy lại tối đa 3 lượt) → chọn &amp; tải PNG trong suốt cho Designer.</p>
 
-      <!-- Tách Design qua ChatGPT — batch of up to 100 photos, worked by the
-           Chrome extension's pool of ChatGPT tabs. -->
+      <!-- Batch of up to 100 photos, worked by the Chrome extension's ChatGPT tab. -->
       <section id="batch-panel">
-        <!-- Two independent flows, chosen before uploading -->
-        <div id="flow-switch" class="design-only mb-4 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 text-sm">
-          <button type="button" data-flow="auto" class="flow-btn rounded-lg px-3 py-2.5 text-left transition">
-            <span class="block font-semibold">⚡ Luồng 1: Auto-Listing</span>
-            <span class="block text-xs opacity-75">Upload → Design → QA → Listing + SEO</span>
-          </button>
-          <button type="button" data-flow="studio" class="flow-btn rounded-lg px-3 py-2.5 text-left transition">
-            <span class="block font-semibold">🎨 Luồng 2: Design &amp; Custom Studio</span>
-            <span class="block text-xs opacity-75">Upload → Design → QA → tự chọn biến thể</span>
-          </button>
-        </div>
-
         <div id="batch-dropzone"
              class="mb-3 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 px-6 py-8 text-center transition">
           <p class="font-medium">Kéo &amp; thả ảnh mẫu vào đây</p>
@@ -81,7 +50,7 @@
           <button id="batch-clear" type="button" class="text-red-500 hover:underline">Xoá danh sách</button>
         </div>
 
-        <details class="design-only mb-3 rounded-xl border border-slate-200 text-sm">
+        <details class="mb-3 rounded-xl border border-slate-200 text-sm">
           <summary class="cursor-pointer select-none px-4 py-2.5 font-medium text-slate-600">⚙️ Tùy chỉnh tách nền &amp; QA</summary>
           <div class="grid gap-4 border-t border-slate-200 p-4 sm:grid-cols-2">
             <div>
@@ -119,7 +88,7 @@
             </div>
             <label class="flex items-center gap-2 sm:col-span-2">
               <input id="qa-auto-retry" type="checkbox" checked disabled class="h-4 w-4 accent-emerald-600" />
-              Ảnh QA chưa đạt (≤ 90 điểm) → tự tách lại sau mỗi lượt, tối đa 3 lượt chạy (luôn bật) — Listing tạo sau khi cả lô xong
+              Ảnh QA chưa đạt (≤ 90 điểm) → tự tách lại sau mỗi lượt, tối đa 3 lượt chạy (luôn bật)
             </label>
           </div>
         </details>
@@ -133,21 +102,18 @@
         <div id="batch-dashboard" class="mt-6 hidden">
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
-              <span id="flow-badge" class="rounded-full bg-slate-800 px-2.5 py-1 font-semibold text-white"></span>
               <span class="rounded-full bg-slate-200 px-2.5 py-1">Chờ <b id="cnt-pending">0</b></span>
-              <span class="dash-design rounded-full bg-indigo-100 px-2.5 py-1 text-indigo-800">Đang tách <b id="cnt-processing">0</b></span>
-              <span class="dash-design rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">Tách nền <b id="cnt-cutout">0</b></span>
-              <span class="dash-design rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">Design xong <b id="cnt-done">0</b></span>
+              <span class="rounded-full bg-indigo-100 px-2.5 py-1 text-indigo-800">Đang tách <b id="cnt-processing">0</b></span>
+              <span class="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">Tách nền <b id="cnt-cutout">0</b></span>
+              <span class="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">Design xong <b id="cnt-done">0</b></span>
               <span class="rounded-full bg-red-100 px-2.5 py-1 text-red-700">Lỗi <b id="cnt-failed">0</b></span>
-              <span class="dash-design mx-1 text-slate-300">|</span>
-              <span class="dash-design rounded-full bg-slate-200 px-2.5 py-1">QA chờ <b id="qa-pending">0</b></span>
-              <span class="dash-design rounded-full bg-violet-100 px-2.5 py-1 text-violet-800">Đang chấm <b id="qa-processing">0</b></span>
-              <span class="dash-design rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800" title="Điểm QA trên 90 (91–100)">🟢 Đạt &gt;90 <b id="qa-pass">0</b></span>
-              <span class="dash-design rounded-full bg-amber-100 px-2.5 py-1 text-amber-800" title="Điểm QA 75–90: chưa đạt, tách lại ở lượt sau">🟡 Chưa đạt 75–90 <b id="qa-warn">0</b></span>
-              <span class="dash-design rounded-full bg-red-100 px-2.5 py-1 text-red-700" title="Điểm QA dưới 75: không đạt, tách lại ở lượt sau">🔴 Không đạt &lt;75 <b id="qa-fail">0</b></span>
-              <span id="qa-error-wrap" class="hidden rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">⚠️ <b id="qa-error">0</b></span>
               <span class="mx-1 text-slate-300">|</span>
-              <span class="rounded-full bg-sky-100 px-2.5 py-1 text-sky-800">🛍️ Listing <b id="cnt-listing">0</b></span>
+              <span class="rounded-full bg-slate-200 px-2.5 py-1">QA chờ <b id="qa-pending">0</b></span>
+              <span class="rounded-full bg-violet-100 px-2.5 py-1 text-violet-800">Đang chấm <b id="qa-processing">0</b></span>
+              <span class="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800" title="Điểm QA trên 90 (91–100)">🟢 Đạt &gt;90 <b id="qa-pass">0</b></span>
+              <span class="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800" title="Điểm QA 75–90: chưa đạt, tách lại ở lượt sau">🟡 Chưa đạt 75–90 <b id="qa-warn">0</b></span>
+              <span class="rounded-full bg-red-100 px-2.5 py-1 text-red-700" title="Điểm QA dưới 75: không đạt, tách lại ở lượt sau">🔴 Không đạt &lt;75 <b id="qa-fail">0</b></span>
+              <span id="qa-error-wrap" class="hidden rounded-full bg-slate-200 px-2.5 py-1 text-slate-700">⚠️ <b id="qa-error">0</b></span>
               <span id="batch-run" class="ml-auto hidden rounded-full px-2.5 py-1 font-semibold"></span>
               <span class="text-slate-500" id="batch-elapsed"></span>
             </div>
@@ -155,22 +121,27 @@
             <p class="mt-1.5 text-xs text-slate-500"><span id="batch-workers"></span> <span id="batch-qa-workers"></span></p>
             <p id="batch-warning" class="mt-1 hidden text-sm font-medium text-red-600"></p>
             <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
-              <a id="batch-full-zip" href="#" class="pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Tải toàn bộ Lô (.ZIP)</a>
-              <a id="batch-zip" href="#" class="dash-design pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">PNG trong suốt (.ZIP)</a>
-              <a id="batch-zip-passed" href="#" class="dash-design pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Chỉ Đạt chuẩn (.ZIP)</a>
               <button id="batch-retry-failed" type="button" class="rounded-lg border border-red-300 px-3 py-1.5 text-red-700 hover:bg-red-50">Chạy lại ảnh lỗi</button>
-              <button id="batch-reprocess" type="button" class="dash-design rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100" title="Tách nền + hậu kỳ lại các ảnh đã xong theo thông số đang chọn">Tách nền lại cả lô</button>
+              <button id="batch-reprocess" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100" title="Tách nền + hậu kỳ lại các ảnh đã xong theo thông số đang chọn">Tách nền lại cả lô</button>
             </div>
           </div>
           <!-- Chọn Design → tải PNG trong suốt chuẩn Photoshop (32-bit RGBA, 300 DPI) -->
-          <div id="pick-bar" class="dash-design mt-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-2 text-xs">
-            <span class="font-semibold text-slate-700">🖼️ Design cho Photoshop:</span>
-            <button id="pick-all" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100">Chọn tất cả Design</button>
-            <button id="pick-none" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100">Bỏ chọn tất cả</button>
-            <span id="pick-count" class="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">Đã chọn 0 Design</span>
-            <a id="pick-download" href="#" class="pointer-events-none ml-auto rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white">Tải Design đã chọn (.ZIP)</a>
+          <div id="pick-bar" class="sticky top-0 z-10 mt-3 rounded-xl border border-violet-200 bg-white/95 p-2 text-xs shadow-sm backdrop-blur">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-semibold text-slate-700">🖼️ Chọn Design:</span>
+              <button id="pick-all" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100 disabled:opacity-40">Chọn tất cả</button>
+              <button id="pick-passed" type="button" class="rounded-lg border border-emerald-300 px-3 py-1.5 text-emerald-800 hover:bg-emerald-50 disabled:opacity-40" title="Chỉ các mẫu Gemini chấm Đạt (> 90): tách sạch, dùng ngay">🟢 Chọn mẫu Đạt QA</button>
+              <button id="pick-review" type="button" class="rounded-lg border border-amber-300 px-3 py-1.5 text-amber-800 hover:bg-amber-50 disabled:opacity-40" title="Mẫu chưa đạt sau các lượt chạy hoặc không chấm được: cần Designer tinh chỉnh tay">🟡 Chọn mẫu cần chỉnh tay</button>
+              <button id="pick-none" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100 disabled:opacity-40">Bỏ chọn tất cả</button>
+              <span id="pick-count" class="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">Đã chọn 0 Design</span>
+              <span class="ml-auto flex flex-wrap gap-1.5">
+                <a id="pick-download" href="#" class="pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white" title="PNG 32-bit RGBA trong suốt, độ phân giải gốc, 300 DPI">Tải Design đã chọn (.ZIP)</a>
+                <button id="pick-quick" type="button" disabled class="rounded-lg border border-violet-300 px-3 py-1.5 font-semibold text-violet-700 enabled:hover:bg-violet-50 disabled:opacity-40" title="Tải từng file PNG riêng lẻ (Chrome có thể hỏi cho phép tải nhiều file)">⚡ Tải nhanh từng file</button>
+              </span>
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500">Mẹo: giữ <b>Shift</b> khi tích để chọn/bỏ cả dải mẫu liên tiếp. File tải về: <code>&lt;tên ảnh&gt;_design_transparent.png</code>.</p>
           </div>
-          <div id="batch-grid" class="mt-3 space-y-3"></div>
+          <div id="batch-grid" class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3"></div>
         </div>
       </section>
 
@@ -179,7 +150,7 @@
     </main>
 
     <footer class="mt-8 text-center text-xs text-slate-400">
-      POD Extractor AI · Hybrid Architecture · FastAPI + Tailwind + Vanilla JS · Mode A: tách nền + hậu kỳ 300 DPI · Mode B: AI flat + tách nền
+      POD Design Extractor · FastAPI + Chrome extension (ChatGPT + Gemini) · Tách nền + hậu kỳ PNG RGBA 300 DPI
     </footer>
   </div>
 
@@ -220,7 +191,7 @@
         <p id="cmp-meta" class="mt-2 text-xs text-slate-500"></p>
       </div>
       <div class="mt-3 flex flex-wrap gap-2">
-        <a id="cmp-download" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700" download>Tải PNG</a>
+        <a id="cmp-download" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700" download>Tải PNG trong suốt</a>
         <button id="cmp-requeue" type="button" class="rounded-lg border border-violet-300 px-4 py-2 text-sm text-violet-700 hover:bg-violet-50 disabled:opacity-40">Gemini chấm lại</button>
       </div>
       <div class="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-slate-200 p-3 text-sm">
@@ -255,13 +226,6 @@
 
     const ACCEPT = /\.(png|jpe?g|webp|bmp)$/i;
     const MAX_MB = 25;
-
-    // Two modes: "chatgpt-batch" (Tách Design qua ChatGPT + QA Gemini) and
-    // "scrape-listing" (Tạo listing dựa trên Data cào: photo → listing, no design, no QA).
-    // Both run as batches through /api/batches and the Chrome extension.
-    function currentMode() {
-      return document.querySelector('input[name="mode"]:checked').value;
-    }
 
     // ---- Tách Design qua ChatGPT — batch of up to 100 photos -------------
     // The server queues one job per photo; the Chrome extension's ChatGPT
@@ -325,20 +289,30 @@
       $("batch-selected-text").textContent = `${n} ảnh đã chọn · ${mb.toFixed(1)} MB`;
       $("batch-start").disabled = n === 0;
       $("batch-start").classList.toggle("hidden", n === 0 && !$("batch-start").dataset.busy);
-      $("batch-start").textContent = n ? `${startLabel(currentFlow())} (${n} ảnh)` : "Bắt đầu";
-    }
-    function startLabel(flow) {
-      return flow === "scrape" ? "Bắt đầu tạo Listing từ Data cào" : flow === "auto" ? "Bắt đầu Auto-Listing" : "Bắt đầu tách Design";
+      $("batch-start").textContent = n ? `Bắt đầu tách Design (${n} ảnh)` : "Bắt đầu";
     }
 
     // ---- chọn Design → Photoshop ----
     const picked = new Set(); // jobIds of the chosen designs (batch on screen)
-    const pickable = () => batch.cards.filter((c) => c.job && c.job.status === "COMPLETED" && c.job.cutout && c.job.cutout.status === "DONE");
+    const quick = { busy: false }; // ⚡ Tải nhanh in progress
+    let lastPicked = null;    // card index of the last box ticked (Shift + click = range)
+    const isReady = (c) => c.job && c.job.status === "COMPLETED" && c.job.cutout && c.job.cutout.status === "DONE";
+    const isPassed = (c) => isReady(c) && c.job.qa && c.job.qa.status === "QA_DONE" && c.job.qa.result.verdict === "PASS";
+    // Needs a designer's hand: graded and not passed after the runs, or QA could not grade it.
+    const needsReview = (c) => isReady(c) && c.job.qa && (c.job.qa.status === "QA_ERROR" ||
+      (c.job.qa.status === "QA_DONE" && c.job.qa.result.verdict !== "PASS" && (c.job.runsExhausted || (batch.info && batch.info.runsDone))));
+    const pickable = () => batch.cards.filter(isReady);
+    function pickOnly(filter) {
+      picked.clear();
+      for (const c of batch.cards.filter(filter)) picked.add(c.job.jobId);
+      renderPick();
+    }
     function renderPick() {
-      const ready = new Set(pickable().map((c) => c.job.jobId));
+      const readyCards = pickable();
+      const ready = new Set(readyCards.map((c) => c.job.jobId));
       for (const id of [...picked]) if (!ready.has(id)) picked.delete(id); // design redone / not there any more
       const n = picked.size;
-      $("pick-count").textContent = `Đã chọn ${n} Design`;
+      $("pick-count").textContent = `Đã chọn ${n}/${ready.size} Design`;
       $("pick-count").className = `rounded-full px-2.5 py-1 font-semibold ${n ? "bg-violet-100 text-violet-800" : "bg-slate-100 text-slate-700"}`;
       const a = $("pick-download");
       const ids = [...picked];
@@ -347,15 +321,47 @@
       a.classList.toggle("pointer-events-none", !n);
       a.classList.toggle("bg-slate-300", !n);
       a.classList.toggle("bg-violet-600", !!n);
-      $("pick-all").disabled = !ready.size;
+      a.classList.toggle("hover:bg-violet-700", !!n);
+      $("pick-quick").disabled = !n || quick.busy;
+      if (!quick.busy) $("pick-quick").textContent = n ? `⚡ Tải nhanh ${n} file` : "⚡ Tải nhanh từng file";
+      $("pick-all").disabled = !ready.size || n === ready.size;
+      $("pick-none").disabled = !n;
+      const passed = readyCards.filter(isPassed).length;
+      const review = readyCards.filter(needsReview).length;
+      $("pick-passed").disabled = !passed;
+      $("pick-passed").textContent = `🟢 Chọn mẫu Đạt QA (${passed})`;
+      $("pick-review").disabled = !review;
+      $("pick-review").textContent = `🟡 Chọn mẫu cần chỉnh tay (${review})`;
       for (const card of batch.cards) {
         const box = card.el.querySelector(".pick-box");
         const on = !!card.job && picked.has(card.job.jobId);
         if (box.checked !== on) box.checked = on;
-        card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn Design" : "Chọn Design";
+        card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn" : "Chọn Design";
         card.el.classList.toggle("ring-2", on);
         card.el.classList.toggle("ring-violet-300", on);
       }
+    }
+    // ⚡ Tải nhanh: each chosen design as its own PNG, one after the other
+    // (Chrome asks once to allow several downloads from this page).
+    async function quickDownload() {
+      const cards = batch.cards.filter((c) => c.job && picked.has(c.job.jobId));
+      if (!cards.length || quick.busy) return;
+      quick.busy = true;
+      const btn = $("pick-quick");
+      btn.disabled = true;
+      for (let i = 0; i < cards.length; i++) {
+        btn.textContent = `Đang tải ${i + 1}/${cards.length}…`;
+        const a = document.createElement("a");
+        a.href = `/api/design-jobs/${cards[i].job.jobId}/photoshop-png`;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        await new Promise((r) => setTimeout(r, 700));
+      }
+      quick.busy = false;
+      showResult(`⚡ Đã gửi ${cards.length} file PNG trong suốt tới trình duyệt. Nếu Chrome hỏi "Tải nhiều tệp", hãy bấm Cho phép.`, "success");
+      renderPick();
     }
 
     // ---- dashboard cards ----
@@ -363,14 +369,14 @@
       const el = document.createElement("div");
       el.className = "card rounded-xl border border-slate-200 bg-white p-3 text-xs";
       el.innerHTML = `
-        <div class="flex flex-col gap-3 lg:flex-row">
-          <div class="design-col w-full shrink-0 lg:w-[290px]">
+        <div>
+          <div class="design-col w-full">
             <div class="flex items-center gap-1">
-              <img class="src h-32 w-[128px] shrink-0 cursor-zoom-in rounded-lg border border-slate-100 bg-white object-contain" alt="Ảnh gốc" title="Ảnh gốc" />
+              <img class="src h-36 min-w-0 flex-1 cursor-zoom-in rounded-lg border border-slate-100 bg-white object-contain" alt="Ảnh gốc" title="Ảnh gốc" />
               <span class="arrow text-slate-300">→</span>
-              <a class="out-link pointer-events-none block w-[128px] shrink-0" target="_blank" rel="noopener" title="Design PNG — bấm để so sánh">
-                <div class="out-wait flex h-32 items-center justify-center rounded-lg border border-dashed border-slate-200 text-slate-400">…</div>
-                <img class="out checker hidden h-32 w-full cursor-pointer rounded-lg border border-emerald-200 object-contain" alt="Design PNG" loading="lazy" />
+              <a class="out-link pointer-events-none block min-w-0 flex-1" target="_blank" rel="noopener" title="Design PNG — bấm để so sánh">
+                <div class="out-wait flex h-36 items-center justify-center rounded-lg border border-dashed border-slate-200 text-slate-400">…</div>
+                <img class="out checker hidden h-36 w-full cursor-pointer rounded-lg border border-emerald-200 object-contain" alt="Design PNG" loading="lazy" />
               </a>
             </div>
             <label class="pick mt-1.5 hidden w-fit cursor-pointer select-none items-center gap-1.5 rounded-md border border-slate-300 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 has-[:checked]:border-violet-500 has-[:checked]:bg-violet-50 has-[:checked]:text-violet-800">
@@ -384,7 +390,6 @@
               <button type="button" class="retry hidden rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700">Chạy lại</button>
             </div>
           </div>
-          <div class="listing-col min-w-0 flex-1"></div>
         </div>`;
       el.querySelector(".src").src = thumbUrl;
       const title = el.querySelector(".name");
@@ -392,9 +397,17 @@
       title.title = name;
       const card = { el, index, name, job: null, file: null, uploadError: null };
       el.querySelector(".retry").addEventListener("click", () => retryCard(card));
-      el.querySelector(".pick-box").addEventListener("change", (e) => {
+      el.querySelector(".pick-box").addEventListener("click", (e) => {
         if (!card.job) return;
-        if (e.target.checked) picked.add(card.job.jobId); else picked.delete(card.job.jobId);
+        const on = e.target.checked;
+        // Shift + click: the whole range since the last box ticked takes the same state.
+        const from = e.shiftKey && lastPicked !== null ? Math.min(lastPicked, card.index) : card.index;
+        const to = e.shiftKey && lastPicked !== null ? Math.max(lastPicked, card.index) : card.index;
+        for (const c of batch.cards) {
+          if (c.index < from || c.index > to || !isReady(c)) continue;
+          if (on) picked.add(c.job.jobId); else picked.delete(c.job.jobId);
+        }
+        lastPicked = card.index;
         renderPick();
       });
       // The original / design thumbnails and the QA badge → side-by-side comparison.
@@ -413,13 +426,6 @@
       if (card.uploadError) return ["Lỗi tải lên: " + card.uploadError, "text-red-600", true];
       if (!job) return ["Đang tải lên...", "text-slate-500", false];
       const cut = job.cutout || {};
-      if (job.status === "SCRAPE") {
-        const l = (job.listings || []).find((x) => x.kind === "LISTING_SCRAPE");
-        if (!l) return ["📦 Data cào · chưa có Listing", "text-slate-500", false];
-        if (l.status === "COMPLETED" && l.result) return ["📦 Data cào · ✓ Listing xong", "text-emerald-700", false];
-        if (l.status === "FAILED") return ["📦 Data cào · lỗi tạo Listing", "text-red-600", false];
-        return [l.status === "PROCESSING" ? "📦 Data cào · ChatGPT đang tạo Listing…" : "📦 Data cào · chờ tab ChatGPT", "text-sky-700", false];
-      }
       if (job.status === "PENDING") {
         const again = job.retries ? ` · chạy lại lần ${job.retries}` :
           job.qaRegenerations ? ` · lượt ${job.run || job.qaRegenerations + 1}/3: QA chưa đạt → tách lại` : "";
@@ -457,14 +463,11 @@
       pick.classList.toggle("flex", !!final);
       const on = !!final && picked.has(card.job.jobId);
       card.el.querySelector(".pick-box").checked = on;
-      card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn Design" : "Chọn Design";
+      card.el.querySelector(".pick-text").textContent = on ? "✓ Đã chọn" : "Chọn Design";
       card.el.classList.toggle("ring-2", on);
       card.el.classList.toggle("ring-violet-300", on);
       out.classList.toggle("hidden", !final);
       card.el.querySelector(".out-wait").classList.toggle("hidden", !!final);
-      const scrape = !!(card.job && card.job.status === "SCRAPE"); // Data cào: no design column
-      link.classList.toggle("hidden", scrape);
-      card.el.querySelector(".arrow").classList.toggle("hidden", scrape);
       link.classList.toggle("pointer-events-none", !final);
       dl.classList.toggle("hidden", !final);
       const [qaText, qaClass] = qaBadge(card.job);
@@ -475,7 +478,6 @@
       card.el.classList.toggle("border-red-300", canRetry);
       card.el.classList.toggle("border-emerald-300", !!final);
       if (compare.card === card) renderCompare();
-      if (window.PodListing) PodListing.renderCard(card);
     }
 
     // 🟢 Đạt (> 90, i.e. 91–100) | 🟡 Chưa đạt (75–90) | 🔴 Không đạt (< 75). Only Đạt passes.
@@ -484,7 +486,7 @@
       if (!qa || !(job.cutout && job.cutout.status === "DONE")) return ["", ""];
       if (qa.status === "QA_PENDING") return ["⏳ Chờ chấm QA" + (qa.retries ? ` (thử lại ${qa.retries}/3: ${qa.errorLabel || "lỗi"})` : ""), "bg-slate-100 text-slate-600"];
       if (qa.status === "QA_PROCESSING") return ["🔎 Gemini đang chấm...", "bg-violet-100 text-violet-800"];
-      // No score after the retries: never counted as passed (no listing, not in the runs).
+      // No score after the retries: never counted as passed — the designer checks it by hand.
       if (qa.status === "QA_ERROR") return [`⚠️ Không chấm được QA: ${qa.errorLabel || "lỗi"} — chưa có điểm`, "bg-slate-200 text-slate-700"];
       const r = qa.result;
       const sc = r.estimated ? `≈${r.score}` : r.score; // ≈: estimated from a prose verdict
@@ -538,8 +540,7 @@
       $("cmp-visual").textContent = r ? r.visualNote || "—" : "—";
       $("cmp-meta").textContent = final ? `${final.width}×${final.height} px · ${final.dpi} DPI` +
         (r ? ` · Gemini: ${r.geminiStatus || "?"} ${r.score}/100` : "") : "";
-      $("cmp-download").href = final ? final.download_url : "#";
-      $("cmp-download").download = card.name.replace(/\.[^.]+$/, "") + ".png";
+      $("cmp-download").href = final ? `/api/design-jobs/${job.jobId}/photoshop-png` : "#"; // RGBA, 300 DPI
       const runs = (job.runAttempts || []).filter((a) => a.qa && a.qa.result)
         .map((a) => `lượt ${a.run || "?"}: ${a.qa.result.score} điểm`);
       const prev = job.previousAttempt && job.previousAttempt.qa && job.previousAttempt.qa.result;
@@ -592,7 +593,7 @@
           try {
             const res = await fetch("/api/extension/submit-result", {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ jobId: d.jobId, workerId: d.workerId || null, image: d.dataUrl, text: d.text || null }),
+              body: JSON.stringify({ jobId: d.jobId, workerId: d.workerId || null, image: d.dataUrl }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
@@ -612,7 +613,10 @@
     // ---- start a batch ----
     $("batch-start").addEventListener("click", startBatch);
     $("pick-all").addEventListener("click", () => { for (const c of pickable()) picked.add(c.job.jobId); renderPick(); });
-    $("pick-none").addEventListener("click", () => { picked.clear(); renderPick(); });
+    $("pick-passed").addEventListener("click", () => pickOnly(isPassed));
+    $("pick-review").addEventListener("click", () => pickOnly(needsReview));
+    $("pick-none").addEventListener("click", () => { picked.clear(); lastPicked = null; renderPick(); });
+    $("pick-quick").addEventListener("click", quickDownload);
 
     async function startBatch() {
       const files = batch.files.slice();
@@ -627,8 +631,7 @@
         const res = await fetch("/api/batches", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ total: files.length, options: batchOptions(), autoRetryQaFail: $("qa-auto-retry").checked,
-            flow: currentFlow() }),
+          body: JSON.stringify({ total: files.length, options: batchOptions() }),
         });
         created = await res.json();
         if (!res.ok) throw new Error((created.error && created.error.message) || "Lỗi tạo lô");
@@ -642,7 +645,7 @@
       batch.id = created.batchId;
       batch.info = created;
       picked.clear();
-      $("batch-dashboard").dataset.batchFlow = created.flow || "";
+      lastPicked = null;
       batch.startedAt = Date.now();
       batch.noWorkerSince = 0;
       localStorage.setItem("podBatchId", batch.id);
@@ -719,25 +722,16 @@
         const c = data.counts;
         const q = data.qaCounts || {};
         const busy = c.PENDING + c.PROCESSING + c.CUTOUT + (q.QA_PENDING || 0) + (q.QA_PROCESSING || 0) > 0 ||
-          (window.PodListing && PodListing.busy(data)) ||
           batch.cards.some((k) => !k.job && !k.uploadError);
         if (!busy) delay = 6000;
-        const ls = data.jobs.flatMap((j) => j.listings || []);
-        const waiting = data.batch.flow === "scrape" // Data cào: listings wait for a ChatGPT tab
-          ? ls.some((l) => l.status === "PENDING") && !ls.some((l) => l.status === "PROCESSING")
-          : c.PENDING > 0 && c.PROCESSING === 0;
-        if (waiting) await checkWorkers(data.workers);
+        if (c.PENDING > 0 && c.PROCESSING === 0) await checkWorkers(data.workers);
         else { batch.noWorkerSince = 0; $("batch-warning").classList.add("hidden"); }
       } catch (_) { /* server restarting — retry */ }
       if (batch.id) batch.poll = setTimeout(pollBatch, delay);
     }
 
     function applyBatch(data) {
-      batch.info = data.batch; // listing.js reads the phase (Pha 1 runs / Pha 2 listings)
-      const scrapeBatch = data.batch.flow === "scrape";
-      $("batch-dashboard").dataset.batchFlow = data.batch.flow || "";
-      $("flow-badge").textContent = { auto: "⚡ Auto-Listing", studio: "🎨 Custom Studio", scrape: "📦 Listing từ Data cào" }[data.batch.flow]
-        || (data.batch.autoListingOnPass ? "⚡ Auto-Listing" : "🎨 Custom Studio");
+      batch.info = data.batch; // runsDone: decides which designs "need a designer's hand"
       const byId = new Map(data.jobs.map((j) => [j.jobId, j]));
       // Rebuild the grid when the page was reloaded (cards come from the server).
       if (!batch.cards.length && data.jobs.length) {
@@ -752,7 +746,6 @@
         // Chroma-Key existed does not switch new batches back to white.
         setBatchOptions({ ...data.batch.options,
           method: data.batch.options.method === "design" ? "chroma" : data.batch.options.method });
-        setFlow(data.batch.flow || (data.batch.autoListingOnPass ? "auto" : "studio"), false);
         $("batch-dashboard").classList.remove("hidden");
       }
       for (const card of batch.cards) {
@@ -767,27 +760,11 @@
       $("cnt-done").textContent = c.COMPLETED;
       $("cnt-failed").textContent = c.FAILED + batch.cards.filter((k) => k.uploadError).length +
         data.jobs.filter((j) => j.status === "COMPLETED" && j.cutout && j.cutout.status === "FAILED").length;
-      let finished = c.COMPLETED;
-      if (scrapeBatch) {
-        // Data cào: progress = listings made; Chờ / Lỗi count listings.
-        const ls = data.jobs.map((j) => (j.listings || []).find((l) => l.kind === "LISTING_SCRAPE")).filter(Boolean);
-        finished = ls.filter((l) => l.status === "COMPLETED" && l.result).length;
-        $("cnt-pending").textContent = ls.filter((l) => l.status === "PENDING" || l.status === "PROCESSING").length +
-          batch.cards.filter((k) => !k.job && !k.uploadError).length;
-        $("cnt-failed").textContent = ls.filter((l) => l.status === "FAILED").length + batch.cards.filter((k) => k.uploadError).length;
-        $("qa-error-wrap").classList.add("hidden");
-      }
+      const finished = c.COMPLETED;
       $("batch-progress").style.width = `${Math.round((100 * finished) / Math.max(total, 1))}%`;
       const mins = Math.floor((Date.now() - batch.startedAt) / 60000);
       const secs = Math.floor((Date.now() - batch.startedAt) / 1000) % 60;
       $("batch-elapsed").textContent = `${finished}/${total} · ${mins}:${String(secs).padStart(2, "0")}`;
-      const done = data.jobs.filter((j) => j.status === "COMPLETED" && j.cutout && j.cutout.status === "DONE").length;
-      const zip = $("batch-zip");
-      zip.href = `/api/batches/${batch.id}/zip`;
-      zip.textContent = `PNG trong suốt (${done})`;
-      zip.classList.toggle("pointer-events-none", done === 0);
-      zip.classList.toggle("bg-slate-300", done === 0);
-      zip.classList.toggle("bg-emerald-600", done > 0);
       const q = data.qaCounts || {};
       $("qa-pending").textContent = q.QA_PENDING || 0;
       $("qa-processing").textContent = q.QA_PROCESSING || 0;
@@ -795,16 +772,8 @@
       $("qa-warn").textContent = q.WARN || 0;
       $("qa-fail").textContent = q.FAIL || 0;
       $("qa-error").textContent = q.QA_ERROR || 0;
-      $("qa-error-wrap").classList.toggle("hidden", !q.QA_ERROR || scrapeBatch);
+      $("qa-error-wrap").classList.toggle("hidden", !q.QA_ERROR);
       renderRun(data);
-      const passed = q.PASS || 0;
-      const zipPassed = $("batch-zip-passed");
-      zipPassed.href = `/api/batches/${batch.id}/zip?only=passed`;
-      zipPassed.textContent = `Chỉ Đạt chuẩn (${passed})`;
-      zipPassed.classList.toggle("pointer-events-none", passed === 0);
-      zipPassed.classList.toggle("bg-slate-300", passed === 0);
-      zipPassed.classList.toggle("bg-emerald-700", passed > 0);
-      if (window.PodListing) PodListing.applyBatch(data);
       renderPick();
       const qaWorkers = data.qaWorkers || [];
       $("batch-qa-workers").textContent = qaWorkers.length
@@ -858,14 +827,13 @@
       if (!b.maxRuns) { el.classList.add("hidden"); return; } // batch made before runs existed
       const notPassed = data.jobs.filter((j) => j.qa && j.qa.status === "QA_DONE" && j.qa.result.verdict !== "PASS").length;
       let text, cls;
-      const pha2 = b.flow === "auto" ? " → Pha 2: tạo Listing" : "";
       if (b.runsDone) {
-        text = notPassed ? `⏹ Pha 1 dừng sau lượt ${b.run}/${b.maxRuns} · ${notPassed} ảnh chưa đạt${pha2}`
-          : `✅ Pha 1 xong ở lượt ${b.run}/${b.maxRuns} · tất cả đạt${pha2}`;
+        text = notPassed ? `⏹ Xong sau lượt ${b.run}/${b.maxRuns} · ${notPassed} ảnh cần Designer chỉnh tay`
+          : `✅ Xong ở lượt ${b.run}/${b.maxRuns} · tất cả Đạt QA`;
         cls = notPassed ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800";
       } else {
         const left = data.jobs.filter((j) => !(j.qa && ["QA_DONE", "QA_ERROR"].includes(j.qa.status)) && j.status !== "FAILED").length;
-        text = `🔁 Pha 1 · Lượt chạy ${b.run}/${b.maxRuns}` + (left ? ` · còn ${left} ảnh đang tách/chấm` : "");
+        text = `🔁 Lượt chạy ${b.run}/${b.maxRuns}` + (left ? ` · còn ${left} ảnh đang tách/chấm` : "");
         cls = "bg-indigo-100 text-indigo-800";
       }
       el.textContent = text;
@@ -878,55 +846,6 @@
       return name + (/Mac OS X/.test(ua) ? " trên Mac" : /Windows/.test(ua) ? " trên Windows" : "");
     }
 
-    $("qa-auto-retry").checked = true; // Lượt chạy are always on (an old batch's "off" never carries over)
-    $("qa-auto-retry").addEventListener("change", async () => {
-      localStorage.setItem("podQaAutoRetryRuns", $("qa-auto-retry").checked ? "1" : "0");
-      if (!batch.id) return;
-      await fetch(`/api/batches/${batch.id}/qa-settings`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ autoRetryQaFail: $("qa-auto-retry").checked }),
-      });
-    });
-    // ---- the two flows: ⚡ Auto-Listing / 🎨 Design & Custom Studio ----
-    // The switch sets the flow of the next upload and of the batch on screen.
-    // "scrape" = mode "Tạo listing dựa trên Data cào" (the auto/studio switch is for the design mode).
-    function currentFlow() { const f = document.body.dataset.flow; return f === "studio" || f === "scrape" ? f : "auto"; }
-    function setFlow(flow, save = true) {
-      flow = flow === "studio" || flow === "scrape" ? flow : "auto";
-      document.body.dataset.flow = flow;
-      const radio = document.querySelector(`input[name="mode"][value="${flow === "scrape" ? "scrape-listing" : "chatgpt-batch"}"]`);
-      if (radio) radio.checked = true;
-      if (save) localStorage.setItem("podMode", flow === "scrape" ? "scrape-listing" : "chatgpt-batch");
-      if (save && flow !== "scrape") localStorage.setItem("podFlow", flow);
-      for (const b of document.querySelectorAll(".flow-btn")) {
-        const on = b.dataset.flow === flow;
-        b.classList.toggle("bg-white", on);
-        b.classList.toggle("shadow", on);
-        b.classList.toggle("text-slate-900", on);
-        b.classList.toggle("text-slate-500", !on);
-      }
-      if (!batch.info) $("flow-badge").textContent = { auto: "⚡ Auto-Listing", studio: "🎨 Custom Studio", scrape: "📦 Listing từ Data cào" }[flow];
-      $("batch-start").textContent = batch.files.length ? `${startLabel(flow)} (${batch.files.length} ảnh)` : "Bắt đầu";
-      if (window.PodListing) PodListing.setFlow(flow);
-    }
-    for (const b of document.querySelectorAll(".flow-btn")) {
-      b.addEventListener("click", async () => {
-        if (b.dataset.flow === currentFlow()) return;
-        setFlow(b.dataset.flow);
-        if (!batch.id || (batch.info && batch.info.flow === "scrape")) return; // a Data cào batch stays as it is
-        const res = await fetch(`/api/batches/${batch.id}/listing-settings`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ flow: currentFlow() }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (data.queued) { wakeWorkers(); ensureBatchPoll(); }
-      });
-    }
-    setFlow(localStorage.getItem("podMode") === "scrape-listing" ? "scrape" : localStorage.getItem("podFlow") || "auto", false);
-    // The mode cards choose the next upload; the batch on screen keeps its own mode.
-    for (const r of document.querySelectorAll('input[name="mode"]')) {
-      r.addEventListener("change", () => setFlow(r.value === "scrape-listing" ? "scrape" : localStorage.getItem("podFlow") || "auto"));
-    }
     $("cmp-close").addEventListener("click", closeCompare);
     $("compare").addEventListener("click", (e) => { if (e.target === $("compare")) closeCompare(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCompare(); });
@@ -1011,9 +930,8 @@
     }
     function hideResult() { $("result").classList.add("hidden"); }
 
-    // The batch flow is the default (and only) mode: follow the last batch at once.
+    // Follow the last batch at once.
     restoreBatch();
   </script>
-  <script src="/assets/listing.js?v=2.12.0"></script>
 </body>
 </html>

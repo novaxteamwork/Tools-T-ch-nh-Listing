@@ -923,184 +923,50 @@ def test_white_method_batch_keeps_white_prompt(client):
     assert job["chromaKey"] is None and "#FFFFFF" in job["prompt"] and job["backgroundInstruction"] is None
 
 
-# ---- Listings (flow 1 Auto-Clone, flow 2 Custom Variant Studio) --------------
-SEO_ANSWER = (
-    'Here you go:\n```json\n{"title": "Vintage Floral Shirt Gift", "tags": ["floral tee", "gift for her", "floral tee"],'
-    ' "description": "Soft cotton tee."}\n```'
-)
-
-
-def _passed_batch(client, auto_listing=False):
-    batch_id, ids = _finished_batch(client, [(180, 20, 160)])
-    if auto_listing:
-        client.post(f"/api/batches/{batch_id}/listing-settings", json={"autoListingOnPass": True})
-    pair = client.get(qa_url()).json()["job"]
-    res = client.post("/api/extension/qa-result", json={"jobId": pair["jobId"], "workerId": "prof1-q1",
-                                                         "result": {"score": 95, "status": "PASS", "summaryVi": "Đạt"}})
-    assert res.json()["verdict"] == "PASS"
-    return batch_id, ids[0]
-
-
-def test_qa_pass_with_switch_on_queues_auto_clone_with_two_images(client, empty_qa_queue):
-    batch_id, design_id = _passed_batch(client, auto_listing=True)
-    listings = client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"]
-    assert [l["kind"] for l in listings] == ["LISTING_AUTO_CLONE"] and listings[0]["status"] == "PENDING"
-
-    reply = client.get(NEXT_JOB).json()
-    job = reply["job"]
-    assert job["kind"] == "LISTING_AUTO_CLONE" and job["jobId"] == listings[0]["listingId"]
-    assert [i["filename"] for i in job["images"]] == ["1_design.png", "2_mockup_goc.jpg"]
-    assert "Image 1" in job["prompt"] and "Image 2" in job["prompt"] and '"tags"' in job["seoPrompt"]
-    # The image prompt itself asks for the SEO JSON under the image: 1 title, 3 tags, short description.
-    assert '{"title": "...", "tags": ["...", "...", "..."], "description": "..."}' in job["prompt"]
-    assert "EXACTLY 3 tags" in job["prompt"] and "at most 140 characters" in job["prompt"]
-    design = Image.open(io.BytesIO(base64.b64decode(job["images"][0]["base64"])))
-    assert design.mode == "RGBA" and design.getpixel((0, 0))[3] == 0
-
-    photo = _b64(Image.new("RGB", (300, 400), (30, 30, 30)))
-    res = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                            "image": photo, "text": SEO_ANSWER})
-    assert res.json() == {"jobId": job["jobId"], "status": "COMPLETED"}
-    item = client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"][0]
-    assert item["seo"] == {"title": "Vintage Floral Shirt Gift", "tags": ["floral tee", "gift for her"],
-                           "description": "Soft cotton tee."}
-    assert Image.open(io.BytesIO(client.get(item["result"]["url"]).content)).size == (300, 400)
-    jpg = client.get(f"/api/listings/{item['listingId']}/image?format=jpg&download=true")
-    assert jpg.headers["content-type"] == "image/jpeg" and "attachment" in jpg.headers["content-disposition"]
-    # The design itself was not touched (no cutout / QA for listings).
-    assert client.get(f"/api/design-jobs/{design_id}").json()["qa"]["result"]["verdict"] == "PASS"
-
-
-def test_switch_off_no_auto_listing_and_design_jobs_go_first(client, empty_qa_queue):
-    batch_id, design_id = _passed_batch(client)
-    assert client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"] == []
-    res = client.post(f"/api/design-jobs/{design_id}/listings", json={"kind": "custom", "choices": {
-        "garment": ["Hoodie", "Crop Top"], "color": ["Black", "Sand / Cream"], "brand": ["Comfort Colors"],
-        "scene": ["Người mẫu mặc"]}})
-    assert res.status_code == 201
-    created = res.json()["created"]
-    assert len(created) == 4 and created[0]["label"] == "Hoodie · Black · Comfort Colors · Người mẫu mặc"
-    assert "garment-dyed" in created[0]["prompt"] and "worn by a model" in created[0]["prompt"]
-    assert "Crop Top" in created[2]["prompt"]
-
-    # A new design photo is handed out before the waiting listings.
-    upload = _upload(client, encode_png(Image.new("RGB", (64, 64), "blue"))).json()
-    assert client.get(NEXT_JOB).json()["job"]["jobId"] == upload["jobId"]
-    job = client.get(NEXT_JOB).json()["job"]
-    assert job["kind"] == "LISTING_CUSTOM" and len(job["images"]) == 1
-
-    # Tab error → back in the queue; rate limit → released.
-    client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1", "error": "x"})
-    assert client.get(f"/api/design-jobs/{design_id}").status_code == 200
-    again = client.get(NEXT_JOB).json()["job"]
-    assert again["kind"] == "LISTING_CUSTOM"
-    rel = client.post("/api/extension/release", json={"jobId": again["jobId"], "workerId": "prof1-1", "reason": "rl"})
-    assert rel.json()["status"] == "PENDING"
-
-
-def test_seo_edit_rerun_delete_and_product_zip(client, empty_qa_queue):
-    batch_id, design_id = _passed_batch(client)
-    client.post(f"/api/design-jobs/{design_id}/listings", json={"kind": "auto"})
-    client.post(f"/api/design-jobs/{design_id}/listings", json={"kind": "custom",
-                                                                 "choices": {"garment": ["T-Shirt"], "color": ["Navy"]}})
-    for _ in range(2):
-        job = client.get(NEXT_JOB).json()["job"]
-        client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                          "image": _b64(Image.new("RGB", (200, 200), "navy")),
-                                                          "text": "no json here"})
-    items = client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"]
-    assert all(i["status"] == "COMPLETED" and not i["seoFound"] for i in items)
-    custom = next(i for i in items if i["kind"] == "LISTING_CUSTOM")
-    edited = client.patch(f"/api/listings/{custom['listingId']}",
-                          json={"title": "Navy Tee", "tags": ["navy", "tee"], "description": "Nice"}).json()
-    assert edited["seo"]["title"] == "Navy Tee" and edited["seoEdited"]
-
-    rerun = client.post(f"/api/listings/{custom['listingId']}/rerun").json()
-    assert rerun["status"] == "PENDING" and rerun["result"]  # old image kept until the new one
-    job = client.get(NEXT_JOB).json()["job"]
-    client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                      "image": _b64(Image.new("RGB", (210, 200), "navy")),
-                                                      "text": '{"title": "AI title", "tags": [], "description": ""}'})
-    after = client.get(f"/api/listings/{custom['listingId']}" + "/image")
-    assert Image.open(io.BytesIO(after.content)).size == (210, 200)
-    assert client.app.state.listings.get(custom["listingId"])["seo"]["title"] == "Navy Tee"  # hand edits win
-
-    archive = zipfile.ZipFile(io.BytesIO(client.get(f"/api/design-jobs/{design_id}/product-zip").content))
-    names = archive.namelist()
-    assert names[0].endswith("_Design_300DPI.png") and "listing_info.csv" in names
-    assert any(n.endswith("_Listing_Auto.png") for n in names) and any("_Variant_01_T-Shirt-Navy" in n for n in names)
-    csv_text = archive.read("listing_info.csv").decode("utf-8-sig")
-    assert "Navy Tee" in csv_text and "navy, tee" in csv_text
-
-    full = zipfile.ZipFile(io.BytesIO(client.get(f"/api/batches/{batch_id}/full-zip").content))
-    assert len([n for n in full.namelist() if n.endswith(".png")]) == 3 and "listing_info.csv" in full.namelist()
-
-    assert client.delete(f"/api/listings/{custom['listingId']}").status_code == 200
-    assert len(client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"]) == 1
-
-
-def test_apply_config_to_all_passed_designs_and_limits(client, empty_qa_queue):
-    batch_id, design_id = _passed_batch(client)
-    res = client.post(f"/api/batches/{batch_id}/listings", json={"kind": "custom", "choices": {
-        "garment": ["T-Shirt"], "color": ["Black", "White"], "style": ["Retro"]}})
-    assert res.json() == {"designs": 1, "created": 2}
-    too_many = {"garment": list("ABCD"), "color": ["Black", "White", "Navy", "Gray"], "style": ["Retro", "Basic"]}
-    assert client.post(f"/api/design-jobs/{design_id}/listings",
-                       json={"kind": "custom", "choices": too_many}).status_code == 400
-    assert client.post(f"/api/design-jobs/{design_id}/listings",
-                       json={"kind": "custom", "choices": {"garment": ["T-Shirt"]}}).status_code == 400
-    assert client.post(f"/api/design-jobs/{design_id}/listings",
-                       json={"kind": "custom", "choices": {"garment": ["T-Shirt"], "color": ["Purple"]}}).status_code == 400
-
-
-def test_auto_flow_batch_never_stops_after_qa_and_missing_seo_is_written_from_the_photo(client, empty_qa_queue):
-    batch = client.post("/api/batches", json={"total": 2, "flow": "auto"}).json()
-    assert batch["flow"] == "auto" and batch["autoListingOnPass"]
-    for index, color in enumerate([(200, 0, 0), (0, 0, 200)]):
+# ---- Lượt chạy (QA > 90, tối đa 3 lượt) ----------------------------------------
+def _run_batch(client, colors):
+    batch = client.post("/api/batches", json={"total": len(colors)}).json()
+    assert batch["autoRetryQaFail"] is True and "flow" not in batch and "autoListingOnPass" not in batch
+    for index, color in enumerate(colors):
         _upload(client, encode_png(Image.new("RGB", (60, 80), color)), name=f"IMG_{index + 1}.jpg",
                 batch_id=batch["batchId"], index=str(index))
-    for _ in range(2):
+    for _ in colors:
         job = client.get(NEXT_JOB).json()["job"]
-        client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "image": _b64(_colored_design((200, 0, 0)))})
-    first = client.get(qa_url()).json()["job"]
-    client.post("/api/extension/qa-result", json={"jobId": first["jobId"], "workerId": "prof1-q1",
-                                                  "result": {"score": 95, "status": "PASS", "summaryVi": "Tốt"}})
-    second = client.get(qa_url()).json()["job"]
-    client.post("/api/extension/qa-result", json={"jobId": second["jobId"], "workerId": "prof1-q1",
-                                                  "error": "Gemini chưa đăng nhập", "fatal": True})
-    jobs = {j["jobId"]: j for j in client.get(f"/api/batches/{batch['batchId']}").json()["jobs"]}
-    assert [l["kind"] for l in jobs[first["jobId"]]["listings"]] == ["LISTING_AUTO_CLONE"]  # PASS → listing
-    assert jobs[second["jobId"]]["listings"] == []  # QA could not grade → no listing, no PASS
-    assert jobs[second["jobId"]]["qa"]["errorKind"] == "login"
-
-    # Image answered without SEO → an SEO job shows ChatGPT the listing photo.
-    job = client.get(NEXT_JOB).json()["job"]
-    client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                      "image": _b64(Image.new("RGB", (300, 300), "gray")), "text": "Sure!"})
-    item = client.app.state.listings.get(job["jobId"])
-    assert item["status"] == "COMPLETED" and item["seoStatus"] == "PENDING"
-    seo_job = client.get(NEXT_JOB).json()["job"]
-    assert seo_job["kind"] == "LISTING_SEO" and seo_job["jobId"] == job["jobId"] and len(seo_job["images"]) == 1
-    assert "product photo" in seo_job["prompt"] and "EXACTLY 3 tags" in seo_job["prompt"]
-    long_title = "Funny Cat Shirt " * 12
-    res = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1", "text":
-                      '{{"title": "{}", "tags": {}, "description": "Nice"}}'.format(long_title, str([f"t{i}" for i in range(16)]).replace("'", '"'))})
-    assert res.json()["seoStatus"] == "DONE"
-    seo = client.app.state.listings.get(job["jobId"])["seo"]
-    assert len(seo["title"]) <= 140 and not seo["title"].endswith(" ") and seo["tags"] == ["t0", "t1", "t2"]
-
-    # ✨ Viết lại → asked again.
-    assert client.post(f"/api/listings/{job['jobId']}/seo").json()["seoStatus"] == "PENDING"
-    assert client.get(NEXT_JOB).json()["job"]["kind"] == "LISTING_SEO"
+        client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "image": _b64(_colored_design((0, 150, 0)))})
+    return batch["batchId"]
 
 
-def test_studio_flow_batch_stops_at_the_design(client, empty_qa_queue):
-    batch_id, _design_id = _passed_batch(client)
-    assert client.get(f"/api/batches/{batch_id}").json()["batch"]["flow"] == "studio"
-    assert client.get(f"/api/batches/{batch_id}").json()["jobs"][0]["listings"] == []
-    # Switching the batch to Luồng 1 queues the passed designs.
-    res = client.post(f"/api/batches/{batch_id}/listing-settings", json={"flow": "auto"}).json()
-    assert res["queued"] == 1 and res["batch"]["flow"] == "auto"
+def test_unpassed_photo_is_redone_in_the_next_run_then_the_batch_stops(client, empty_qa_queue):
+    batch_id = _run_batch(client, [(10, 10, 10), (20, 20, 20)])
+    _grade(client, 95)
+    redo, res = _grade(client, 82)
+    assert res["regenerated"] is True
+    assert client.get(f"/api/batches/{batch_id}").json()["batch"]["run"] == 2
+    _redo(client, redo)
+    _grade(client, 96)
+    batch = client.get(f"/api/batches/{batch_id}").json()["batch"]
+    assert batch["runsDone"] is True and batch["run"] == 2
+    assert client.get(NEXT_JOB).json()["job"] is None  # nothing else queued after the design: no listing step
+
+
+def test_photo_still_not_passed_after_3_runs_keeps_its_best_attempt(client, empty_qa_queue):
+    batch_id = _run_batch(client, [(30, 30, 30), (40, 40, 40)])
+    _grade(client, 93)
+    bad, _ = _grade(client, 80)
+    for score in (86, 84):  # runs 2 and 3 still not > 90
+        _redo(client, bad)
+        _grade(client, score)
+    summary = client.get(f"/api/batches/{batch_id}").json()
+    assert summary["batch"]["runsDone"] is True and summary["batch"]["run"] == 3
+    jobs = {j["jobId"]: j for j in summary["jobs"]}
+    assert jobs[bad]["runsExhausted"] is True and jobs[bad]["qa"]["result"]["score"] == 86  # best of the 3 runs
+    assert client.get(NEXT_JOB).json()["job"] is None
+
+
+def test_listing_endpoints_are_gone(client):
+    for method, url in (("get", "/api/listing-options"), ("post", "/api/listings/x/rerun"),
+                        ("get", "/api/batches/" + "0" * 32 + "/full-zip")):
+        assert getattr(client, method)(url).status_code in (404, 405)
 
 
 def test_extension_reload_releases_every_job_of_that_profile(client, empty_qa_queue):
@@ -1108,74 +974,11 @@ def test_extension_reload_releases_every_job_of_that_profile(client, empty_qa_qu
     client.app.state.active_profile = None  # single-profile lock: let the second profile in
     mine = _claimed_job(client, worker="abc123-2")
     res = client.post("/api/extension/release-profile", json={"profileInstanceId": "abc123"}).json()
-    assert res["released"] == [mine["jobId"]] and res["listingsReleased"] == []
+    assert res["released"] == [mine["jobId"]]
     assert client.get(f"/api/design-jobs/{mine['jobId']}").json()["status"] == "PENDING"
     assert client.get(f"/api/design-jobs/{other['jobId']}").json()["status"] == "PROCESSING"
     assert client.post("/api/extension/release-profile", json={"profileInstanceId": "../x"}).status_code == 400
     client.post("/api/extension/release-profile", json={"profileInstanceId": "fff999"})
-
-
-def test_seo_parser_takes_one_title_three_tags_and_ignores_the_prompt_template():
-    from pod_studio.services.listings import parse_seo
-
-    template_echo = 'After the image... {"title": "...", "tags": ["...", "...", "..."], "description": "..."}'
-    assert parse_seo(template_echo) is None
-    answer = template_echo + (
-        '\nHere is your listing:\n```json\n{"title": "Retro Cat Mom Shirt, Funny Cat Lover Gift",'
-        ' "tags": ["Cat Mom", "#retro cat", "cat lover gift", "fourth tag"],'
-        ' "description": "Soft ring-spun cotton tee.\nBold retro print. Relaxed unisex fit."}\n```'
-    )
-    assert parse_seo(answer) == {
-        "title": "Retro Cat Mom Shirt, Funny Cat Lover Gift",
-        "tags": ["cat mom", "retro cat", "cat lover gift"],
-        "description": "Soft ring-spun cotton tee.\nBold retro print. Relaxed unisex fit.",
-    }
-
-
-def test_custom_listing_prompt_asks_for_the_seo_json_under_the_image():
-    from pod_studio.services.listings import LISTING_CUSTOM, _prompts_for
-
-    prompts = _prompts_for(LISTING_CUSTOM, {"garment": "Hoodie", "color": "Black", "brand": None, "style": None,
-                                            "scene": None})
-    assert "black pullover hoodie" in prompts["prompt"]
-    assert prompts["prompt"].rstrip().endswith("the style of the printed design and the fit.")
-    assert "After the image is generated, write right below it ONE JSON block" in prompts["prompt"]
-    assert "The product is a Black Hoodie." in prompts["seoPrompt"]
-
-
-def test_transparent_listing_image_is_rejected_as_the_design_and_requeued(client, empty_qa_queue):
-    """The uploaded design echoed back by ChatGPT (transparent PNG) is never stored as the mockup."""
-    _batch_id, _ = _passed_batch(client, auto_listing=True)
-    job = client.get(NEXT_JOB).json()["job"]
-    assert job["kind"] == "LISTING_AUTO_CLONE"
-    assert "complete product MOCKUP photo" in job["prompt"] and "Never return the design image" in job["prompt"]
-    design = Image.new("RGBA", (300, 300), (0, 0, 0, 0))
-    design.paste(Image.new("RGBA", (120, 120), (200, 30, 30, 255)), (90, 90))
-    res = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                            "image": _b64(design), "text": SEO_ANSWER})
-    body = res.json()
-    assert res.status_code == 200 and body["status"] == "PENDING" and "nền trong suốt" in body["rejected"]
-    item = client.app.state.listings.get(job["jobId"])
-    assert item["result"] is None and item["retries"] == 1  # slot 3 stays "đang tạo", job goes back to the queue
-
-    again = client.get(NEXT_JOB).json()["job"]
-    assert again["jobId"] == job["jobId"]
-    photo = Image.new("RGBA", (300, 400), (40, 40, 40, 255))  # opaque product photo, even with an alpha band
-    ok = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                           "image": _b64(photo), "text": SEO_ANSWER})
-    assert ok.json()["status"] == "COMPLETED"
-    assert client.app.state.listings.get(job["jobId"])["result"]["width"] == 300
-
-
-def test_description_is_kept_whole_capitalised_and_ends_with_a_full_stop():
-    from pod_studio.services.listings import parse_seo
-
-    seo = parse_seo('{"title": "Cat Tee", "tags": ["cat"], "description": "soft cotton tee.  bold retro print, '
-                    'relaxed unisex fit"}')
-    assert seo["description"] == "Soft cotton tee. Bold retro print, relaxed unisex fit."
-    full = ("This washed charcoal T-shirt features soft fabric with a vintage-inspired finish. "
-            "The graphic shows six players with printed signatures. Its relaxed unisex fit is perfect for game days.")
-    assert parse_seo(f'{{"title": "T", "tags": [], "description": "{full}"}}')["description"] == full
 
 
 def test_design_prompt_demands_open_counters_clean_edges_and_a_final_check():
@@ -1192,50 +995,6 @@ def test_design_prompt_demands_open_counters_clean_edges_and_a_final_check():
         assert f"these must be {key}, never filled solid" in rule and "e, g, o, p, q" in rule
 
 
-def _auto_batch(client, colors):
-    batch = client.post("/api/batches", json={"total": len(colors), "flow": "auto", "autoRetryQaFail": False}).json()
-    assert batch["autoRetryQaFail"] is True  # runs are always on, whatever an old page sends
-    for index, color in enumerate(colors):
-        _upload(client, encode_png(Image.new("RGB", (60, 80), color)), name=f"IMG_{index + 1}.jpg",
-                batch_id=batch["batchId"], index=str(index))
-    for _ in colors:
-        job = client.get(NEXT_JOB).json()["job"]
-        client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "image": _b64(_colored_design((0, 150, 0)))})
-    return batch["batchId"]
-
-
-def test_listings_wait_for_the_whole_phase_1_then_come_all_at_once(client, empty_qa_queue):
-    batch_id = _auto_batch(client, [(10, 10, 10), (20, 20, 20)])
-    listings = lambda: {j["jobId"]: j["listings"] for j in client.get(f"/api/batches/{batch_id}").json()["jobs"]}  # noqa: E731
-    passed, _ = _grade(client, 95)
-    assert all(v == [] for v in listings().values())  # Pha 1: a PASS does not jump to its listing
-    redo, res = _grade(client, 82)
-    assert res["regenerated"] is True and all(v == [] for v in listings().values())  # still Pha 1 (run 2/3)
-    _redo(client, redo)
-    _, res = _grade(client, 96)
-    batch = client.get(f"/api/batches/{batch_id}").json()["batch"]
-    assert batch["runsDone"] is True and batch["run"] == 2 and batch["listingsQueuedAt"]
-    got = listings()
-    assert [l["kind"] for l in got[passed]] == ["LISTING_AUTO_CLONE"] and [l["kind"] for l in got[redo]] == ["LISTING_AUTO_CLONE"]
-
-
-def test_photo_still_not_passed_after_3_runs_never_blocks_phase_2(client, empty_qa_queue):
-    batch_id = _auto_batch(client, [(30, 30, 30), (40, 40, 40)])
-    passed, _ = _grade(client, 93)
-    bad, _ = _grade(client, 80)
-    for score in (84, 86):  # runs 2 and 3 still not > 90
-        _redo(client, bad)
-        _grade(client, score)
-    summary = client.get(f"/api/batches/{batch_id}").json()
-    assert summary["batch"]["runsDone"] is True and summary["batch"]["run"] == 3
-    jobs = {j["jobId"]: j for j in summary["jobs"]}
-    assert [l["kind"] for l in jobs[passed]["listings"]] == ["LISTING_AUTO_CLONE"]  # Pha 2 ran
-    assert jobs[bad]["listings"] == [] and jobs[bad]["runsExhausted"] is True and jobs[bad]["qa"]["result"]["score"] == 86
-    assert client.get(NEXT_JOB).json()["job"]["kind"] == "LISTING_AUTO_CLONE"  # nothing stuck: the listing job runs
-    # "Vẫn tạo Listing" still works for the unpassed photo after the runs.
-    assert client.post(f"/api/design-jobs/{bad}/listings", json={"kind": "auto"}).status_code == 201
-
-
 def test_design_prompt_keeps_tiny_marks_true_tones_and_the_whole_design():
     from pod_studio.services.design_jobs import DESIGN_PROMPT, qa_feedback
 
@@ -1244,97 +1003,6 @@ def test_design_prompt_keeps_tiny_marks_true_tones_and_the_whole_design():
     note = qa_feedback({"result": {"score": 82, "textNote": "Thiếu ký hiệu TM", "visualNote": "Màu tươi hơn", "summaryVi": ""}})
     assert "82/100" in note and "Thiếu ký hiệu TM" in note and "Fix every one" in note
     assert qa_feedback({"status": "QA_ERROR"}) == ""
-
-
-# ---- Tạo listing dựa trên Data cào: photo → listing, no design, no QA -----------
-def _product_photo(seed: int) -> bytes:
-    image = Image.new("RGB", (300, 400), (240, 230, 200))
-    ImageDraw.Draw(image).rectangle([60 + seed, 120, 240, 300], fill=(20 + seed, 20, 120))
-    return encode_png(image)
-
-
-def test_scrape_mode_skips_design_and_qa_and_makes_one_listing_per_photo(client, empty_qa_queue):
-    batch = client.post("/api/batches", json={"total": 2, "flow": "scrape"}).json()
-    assert batch["flow"] == "scrape" and not batch.get("maxRuns") and batch["autoListingOnPass"] is False
-    ids = [_upload(client, _product_photo(i), name=f"san_pham_{i + 1}.jpg", batch_id=batch["batchId"],
-                   index=str(i)).json()["jobId"] for i in range(2)]
-    summary = client.get(f"/api/batches/{batch['batchId']}").json()
-    assert [j["status"] for j in summary["jobs"]] == ["SCRAPE", "SCRAPE"]
-    assert all(j["prompt"] is None and not j.get("qa") and not j.get("cutout") for j in summary["jobs"])
-    assert [[l["kind"] for l in j["listings"]] for j in summary["jobs"]] == [["LISTING_SCRAPE"]] * 2
-    assert summary["counts"]["PENDING"] == 0  # nothing for design extraction
-
-    job = client.get(NEXT_JOB).json()["job"]  # straight to the listing: only the product photo
-    assert job["kind"] == "LISTING_SCRAPE" and job["designJobId"] == ids[0]
-    assert [i["filename"] for i in job["images"]] == ["anh_san_pham.jpg"]
-    assert "scraped data" in job["prompt"] and "EXACTLY 3 tags" in job["prompt"] and "3-4 complete sentences" in job["prompt"]
-    assert '"description"' in job["seoPrompt"]
-    assert client.get(qa_url()).json()["job"] is None  # never graded by Gemini
-
-    # ChatGPT's page echoing the uploaded photo is not a new listing photo.
-    echo = base64.b64encode(client.get(f"/api/design-jobs/{ids[0]}/image").content).decode()
-    res = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1", "image": echo})
-    assert "đúng ảnh sản phẩm" in res.json()["rejected"]
-
-    job = client.get(NEXT_JOB).json()["job"]  # requeued (retry 1/2)
-    assert job["kind"] == "LISTING_SCRAPE" and job["designJobId"] == ids[0]
-    mockup = Image.new("RGB", (512, 512), (90, 90, 90))
-    ImageDraw.Draw(mockup).ellipse([100, 100, 400, 400], fill=(200, 40, 40))
-    text = ('```json\n{"title": "Retro Sunset Graphic Tee", "tags": ["retro tee", "sunset shirt", "gift tee"], '
-            '"description": "soft cotton tee with a retro sunset print. Great gift for her"}\n```')
-    res = client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                            "image": _b64(mockup), "text": text})
-    assert res.json()["status"] == "COMPLETED"
-    item = client.get(f"/api/batches/{batch['batchId']}").json()["jobs"][0]["listings"][0]
-    assert item["seo"]["title"] == "Retro Sunset Graphic Tee" and len(item["seo"]["tags"]) == 3
-    assert item["seo"]["description"] == "Soft cotton tee with a retro sunset print. Great gift for her."
-
-    # "↻ Tạo lại" makes a new version of the same listing; the product ZIP has photo + listing + csv.
-    again = client.post(f"/api/design-jobs/{ids[0]}/listings", json={"kind": "auto"}).json()
-    assert [l["kind"] for l in again["listings"]] == ["LISTING_SCRAPE"] and again["created"][0]["status"] == "PENDING"
-    names = zipfile.ZipFile(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/product-zip").content)).namelist()
-    assert names == ["san_pham_1_Anh_mau.jpg", "san_pham_1_Listing_Data.png", "listing_info.csv"]
-    full = zipfile.ZipFile(io.BytesIO(client.get(f"/api/batches/{batch['batchId']}/full-zip").content))
-    assert "Data cào" in full.read("listing_info.csv").decode("utf-8-sig")
-    # A Data cào batch never turns into a design batch.
-    assert client.post(f"/api/batches/{batch['batchId']}/listing-settings", json={"flow": "auto"}).json()["batch"]["flow"] == "scrape"
-
-
-def test_design_mode_unchanged_next_to_scrape_mode(client, empty_qa_queue):
-    batch = client.post("/api/batches", json={"total": 1, "flow": "auto"}).json()
-    assert batch["maxRuns"] == 3 and batch["flow"] == "auto"
-    up = _upload(client, _product_photo(5), name="design.jpg", batch_id=batch["batchId"], index="0").json()
-    assert up["status"] == "PENDING" and up["prompt"]
-    assert client.get(NEXT_JOB).json()["job"]["jobId"] == up["jobId"]  # design extraction as before
-
-
-def test_scrape_mockup_prompt_is_a_real_photo_with_free_varied_settings():
-    from pod_studio.services.listings import SCRAPE_IDEAS, pick_ideas, scrape_prompt
-
-    ideas = pick_ideas()
-    assert len(ideas) == 3 and set(ideas) <= set(SCRAPE_IDEAS)
-    prompt = scrape_prompt(ideas)
-    for phrase in ("phone or a regular camera", "Never a 3D render", "weave texture", "never a flat sticker",
-                   "soft, realistic shadows", "KEEP EXACTLY", "your free choice", "not a limit", *ideas):
-        assert phrase in prompt
-    assert len({tuple(pick_ideas()) for _ in range(20)}) > 1  # other examples each time
-
-
-def test_every_scrape_image_gets_other_example_shots(client, empty_qa_queue):
-    batch = client.post("/api/batches", json={"total": 1, "flow": "scrape"}).json()
-    up = _upload(client, _product_photo(7), name="ao.jpg", batch_id=batch["batchId"], index="0").json()
-    prompts = []
-    for _ in range(4):
-        job = client.get(NEXT_JOB).json()["job"]
-        assert job["kind"] == "LISTING_SCRAPE" and "EXACTLY 3 tags" in job["prompt"]
-        item = client.get(f"/api/batches/{batch['batchId']}").json()["jobs"][0]["listings"][0]
-        assert all(idea in job["prompt"] for idea in item["sceneIdeas"])
-        prompts.append(job["prompt"])
-        client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
-                                                          "error": "test: no image"})
-        if client.get(f"/api/batches/{batch['batchId']}").json()["jobs"][0]["listings"][0]["status"] == "FAILED":
-            client.post(f"/api/design-jobs/{up['jobId']}/listings", json={"kind": "scrape"})
-    assert len(set(prompts)) > 1
 
 
 # ---- Chọn Design → tải PNG chuẩn Photoshop -----------------------------------------

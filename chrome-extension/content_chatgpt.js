@@ -9,10 +9,6 @@
 //      unchanged for 1.5 s (the full-resolution file has replaced the preview);
 //   3. report the image URL to background.js, which downloads the original
 //      file and posts it to the web app.
-// Listing jobs (LISTING_AUTO_CLONE / LISTING_CUSTOM) ask for the mockup image
-// plus one SEO JSON block under it, and finish by themselves when the image
-// is loaded, the Stop button is gone and the answer text is still for 1.2 s:
-// image + SEO go to the web app together (see runListing).
 // ChatGPT's rate-limit message makes the tab hand its job back (background
 // pauses this tab 30 s). An always-visible "📤" button sends the newest big
 // image by hand (emergency only).
@@ -559,7 +555,7 @@
   const ECHO_WINDOW_MS = 6000;
 
   let lastUpload = null;                 // { w, h } of the photo of the current/last job
-  let uploads = [];                      // every { w, h } attached (listing jobs: 2 photos)
+  let uploads = [];                      // every { w, h } attached
   const firstSeen = new WeakMap();       // img -> time first noticed after sending
   let echoSrcs = new Set();              // srcs of the uploaded photo shown after sending
 
@@ -763,11 +759,7 @@
     if (!lastJobInfo) throw new Error("Tab này chưa chạy job nào — tải lại tab (F5)");
     const src = imgSrc(img);
     const dataUrl = src.startsWith("data:image/") ? src : await readAsDataUrl(src);
-    const seo = findSeo(EMPTY_SNAPSHOT);
-    const message = {
-      type: "POD_MANUAL_IMAGE", jobId: lastJobInfo.jobId, workerId: lastJobInfo.workerId,
-      dataUrl, text: seo ? JSON.stringify(seo) : null,
-    };
+    const message = { type: "POD_MANUAL_IMAGE", jobId: lastJobInfo.jobId, workerId: lastJobInfo.workerId, dataUrl };
     const origin = new URL(webAppUrl).origin;
     const target = window.open(`${webAppUrl}/#pod-manual`, "pod_webapp_manual");
     if (!target) throw new Error("Chrome chặn mở tab Web App — cho phép pop-up rồi bấm lại");
@@ -827,10 +819,7 @@
         return flash("Đã lấy ảnh, đang gửi về Web...");
       }
       try {
-        const seo = findSeo(EMPTY_SNAPSHOT); // a listing's SEO JSON under the image, if any
-        const reply = await chrome.runtime.sendMessage({
-          type: "POD_MANUAL_SUBMIT", ...(await imagePayload(img)), text: seo ? JSON.stringify(seo) : null,
-        });
+        const reply = await chrome.runtime.sendMessage({ type: "POD_MANUAL_SUBMIT", ...(await imagePayload(img)) });
         log("📤 kết quả:", reply);
         flash(reply && reply.ok ? `Đã gửi cho job ${reply.jobId.slice(0, 8)}… ✓` : (reply && reply.error) || "Không gửi được");
       } catch (err) {
@@ -981,8 +970,6 @@
     // The photo must be attached BEFORE the prompt is typed and sent.
     clearEditor(editor);
     progress("Đang tải ảnh lên ChatGPT...");
-    // Listing jobs send 1–2 photos (Image 1 = design, Image 2 = mockup),
-    // attached one after the other, in that order.
     const photos = job.images && job.images.length ? job.images : [job.image];
     job.image = null; job.images = null; // the base64 copies are no longer needed (RAM)
     uploads = [];
@@ -1000,22 +987,10 @@
     progress("Đang điền prompt...");
     await typePrompt(editor, job.prompt);
 
-    // SEO-only job: the listing photo + the SEO prompt → a text answer.
-    if (job.kind === "LISTING_SEO") {
-      const before = seoSnapshot();
-      progress("Đang hỏi Title / Tags / Description (SEO)...");
-      await send(editor);
-      const text = await collectSeo(before);
-      statusBar.done("Đã có SEO, đang gửi về Web...");
-      return { text };
-    }
-
     const known = snapshotImages();
     echoSrcs = new Set();
     log(`trước khi gửi: ${known.elements.size} thẻ <img>, ${known.srcs.size} src trên trang (kể cả ảnh trong khung nhập) — ` +
       "tất cả sẽ bị bỏ qua");
-
-    if (/^LISTING_/.test(job.kind || "")) return runListing(job, editor, known);
 
     const initialTurns = assistantTurns().length;
     progress("Đang gửi sang ChatGPT...");
@@ -1030,162 +1005,7 @@
     return imagePayload(img);
   }
 
-  // ---- listing jobs (LISTING_AUTO_CLONE / LISTING_CUSTOM) ---------------------
-  // One prompt asks for the mockup image AND, right under it, one JSON block
-  // {title, tags (3), description}. Every 1.5 s (and on every POD_TICK) the
-  // page is checked; the job is done when ALL THREE hold:
-  //   1. a new result <img> is fully loaded (complete && naturalWidth > 256);
-  //   2. ChatGPT's Stop button (button[data-testid="stop-button"]) is gone;
-  //   3. the text of the last answer has not changed for 1.2 s.
-  // Then the image and the SEO are sent to the web app together, by itself.
-  // No JSON under the image → asked once more in the same chat (still
-  // automatic); the image is never lost because of a missing SEO.
-  const LISTING_SCAN_MS = 1500;
-  const ANSWER_STABLE_MS = 1200;
-  const LISTING_IMAGE_TIMEOUT_MS = 300000; // background.js gives a listing job 480 s in all
-  const LISTING_PICKER_AFTER_MS = 180000;  // last resort only: ⚡ buttons after 3 min without a result
-  // Only ChatGPT's own Stop button: generic "Stop…/Dừng…" labels also match the
-  // dictation / voice buttons, which never go away.
-  const STOP_GENERATING = [
-    'button[data-testid="stop-button"]',
-    'button[aria-label="Stop streaming"]',
-    'button[aria-label*="Stop generating" i]',
-  ];
-  const stopShown = () => deepQueryAll(STOP_GENERATING).some(isVisible);
-
-  async function runListing(job, editor, known) {
-    const seoBefore = seoSnapshot();
-    progress("Đang gửi sang ChatGPT (ảnh mockup + SEO)...");
-    await send(editor);
-    const sentAt = Date.now();
-    progress("Đang chờ ChatGPT vẽ ảnh và viết SEO...");
-    const { img, how } = await waitListingResult(known, sentAt, seoBefore);
-    const payload = await imagePayload(img);
-    let seo = findSeo(seoBefore);
-    let text = seo ? JSON.stringify(seo) : "";
-    log(`lấy ảnh listing (${how}): ${describeImg(img)}` +
-      (seo ? ` + SEO "${seo.title.slice(0, 60)}" · ${seo.tags.length} tags` : " — chưa có JSON SEO dưới ảnh"));
-    if (!seo && job.seoPrompt) {
-      try {
-        text = await askSeo(job.seoPrompt);
-      } catch (err) {
-        log(`không hỏi được SEO: ${err.message || err}`);
-        text = answerTail();
-      }
-    }
-    statusBar.done(text.startsWith("{") ? "Đã có ảnh + SEO, đang gửi về Web..." : "Đã có ảnh, đang gửi về Web...");
-    return { ...payload, text };
-  }
-
-  function waitListingResult(known, sentAt, seoBefore) {
-    return new Promise((resolve, reject) => {
-      let finished = false;
-      let lastText = null;
-      let lastTextChange = Date.now();
-      let lastSrc = "";
-      let lastLog = 0;
-      let pickerShown = false;
-      const uploadEchoes = new Set(); // our uploaded photos shown again in the chat
-      const badge = createBadge();
-      const picker = createManualPicker((img) => finish(null, { img, how: "manual" }));
-      manualPick = (img) => finish(null, { img, how: "manual" });
-
-      function finish(error, value) {
-        if (finished) return;
-        finished = true;
-        manualPick = null;
-        clearInterval(interval);
-        tickListeners.delete(check);
-        picker.destroy();
-        badge.remove();
-        error ? reject(error) : resolve(value);
-      }
-
-      function check() {
-        if (finished) return;
-        const now = Date.now();
-        const elapsed = Math.round((now - sentAt) / 1000);
-        const images = newPageImages(known, sentAt);
-        for (const img of images) if (img.loading === "lazy") img.loading = "eager";
-
-        const limited = rateLimitMessage();
-        if (limited && !images.some(isBigLoaded)) {
-          const err = new Error(`ChatGPT giới hạn tốc độ: "${limited}"`);
-          err.rateLimited = true;
-          return finish(err);
-        }
-
-        // 1. the result image, fully loaded (not a blurred preview) and NEW:
-        //    never one of the photos we uploaded (Image 1 design / Image 2
-        //    mockup). ChatGPT shows them again in the chat, sometimes many
-        //    seconds after sending, at exactly their uploaded pixel size.
-        for (const img of images) {
-          if (img.complete && sameAsUpload(img) && !uploadEchoes.has(img)) {
-            uploadEchoes.add(img);
-            log(`bỏ qua ảnh đã upload hiện lại trong chat: ${describeImg(img)}`);
-          }
-        }
-        const ready = images
-          .filter((img) => img.complete && img.naturalWidth > 256 && VALID_SRC.test(imgSrc(img)) && !isBlurred(img) &&
-            !uploadEchoes.has(img))
-          .sort(bySizeDesc);
-        const best = ready[0] || null;
-        const src = best ? imgSrc(best) : "";
-        const sameImage = !!best && src === lastSrc;
-        lastSrc = src;
-        // 2. Stop button gone.
-        const stop = stopShown();
-        // 3. last answer's text unchanged for 1.2 s.
-        const answer = lastAnswer();
-        if (answer.text !== lastText) { lastText = answer.text; lastTextChange = now; }
-        const still = now - lastTextChange;
-        const generating = GENERATING_TEXT.test(answer.source === "assistant" ? answer.text : "");
-
-        if (best && sameImage && !stop && still >= ANSWER_STABLE_MS && !generating) {
-          log(`listing xong (${elapsed}s): ảnh ${describeImg(best)} · Stop=không · chữ đứng yên ${still} ms (${answer.source})`);
-          return finish(null, { img: best, how: "auto" });
-        }
-
-        // A text-only answer (refusal / question): fail with its words.
-        if (!best && answer.source === "assistant" && answer.text && !stop && !generating &&
-            now - sentAt >= TEXT_ONLY_AFTER_MS && still >= TEXT_STABLE_MS && !images.length) {
-          return finish(new Error(`ChatGPT trả lời nhưng không tạo ảnh: "${answer.text.replace(/\s+/g, " ").slice(0, 200)}"`));
-        }
-
-        if (!pickerShown && now - sentAt >= LISTING_PICKER_AFTER_MS) {
-          pickerShown = true;
-          log(`sau ${elapsed}s vẫn chưa đủ điều kiện → hiện nút ⚡ dự phòng`);
-        }
-        if (pickerShown) picker.update(images.filter((img) => isVisible(img) && img.naturalWidth > 100 && !uploadEchoes.has(img)));
-        const seoSeen = !!findSeo(seoBefore);
-        badge.set(`${best ? "ảnh ✓" : "đang vẽ ảnh"} · ${stop ? "ChatGPT đang viết" : "đã dừng"} · ` +
-          `SEO ${seoSeen ? "✓" : "…"} (${elapsed}s) — tự gửi về Web khi xong`);
-
-        if (now - lastLog >= 5000) {
-          lastLog = now;
-          log(`chờ listing (${elapsed}s): ảnh mới ${images.length}, ảnh xong ${ready.length}` +
-            `${best ? ` [${describeImg(best)}]` : ""}, Stop=${stop}, chữ đứng yên ${still} ms (${answer.source}, ` +
-            `${answer.text.length} ký tự), JSON SEO=${seoSeen}`);
-        }
-        if (now - sentAt > LISTING_IMAGE_TIMEOUT_MS) {
-          finish(new Error(`Hết ${Math.round(LISTING_IMAGE_TIMEOUT_MS / 1000)}s chưa có ảnh listing từ ChatGPT`));
-        }
-      }
-
-      const interval = setInterval(check, LISTING_SCAN_MS);
-      tickListeners.add(check);
-      check();
-    });
-  }
-
-  // ---- reading ChatGPT's answer text (for the SEO JSON) -----------------------
-  // ChatGPT's markup changes often (roles, shadow roots): every lookup walks
-  // into shadow roots, and when no answer element can be found the whole
-  // conversation's text is used instead, so the JSON is still found.
-  const SEO_REMINDER = "Please output now ONLY the JSON block for the product above: " +
-    '{"title": "...", "tags": ["...", "...", "..."], "description": "..."} ' +
-    "(1 title up to 140 characters, exactly 3 tags, a 2-3 sentence description).";
-
+  // Every element matching ``selectors``, also inside shadow roots.
   function deepQueryAll(selectors, root = document) {
     const found = [];
     const walk = (node) => {
@@ -1194,171 +1014,6 @@
     };
     walk(root);
     return found;
-  }
-  // innerText, plus the text inside any shadow roots below the element.
-  function deepText(el) {
-    const parts = [el.innerText || el.textContent || ""];
-    const walk = (node) => {
-      for (const child of node.querySelectorAll("*")) {
-        if (!child.shadowRoot) continue;
-        for (const inner of child.shadowRoot.children) parts.push(inner.innerText || inner.textContent || "");
-        walk(child.shadowRoot);
-      }
-    };
-    walk(el);
-    return parts.join("\n");
-  }
-  const messageText = (el) => {
-    const parts = [deepText(el)];
-    for (const code of el.querySelectorAll("pre, code")) parts.push(code.textContent || "");
-    return parts.join("\n");
-  };
-  const assistantMessages = () => deepQueryAll(SEL.assistantMessage).filter((el) =>
-    !el.parentElement || !el.parentElement.closest(SEL.assistantMessage.join(","))); // outermost only
-  const threadRoot = () => query(["#thread", "main", '[role="main"]']) || document.body;
-
-  // The last answer: ChatGPT's last message, or (markup without roles) the
-  // whole conversation — its text also stops changing when ChatGPT is done.
-  function lastAnswer() {
-    const messages = assistantMessages();
-    if (messages.length) return { text: messageText(messages[messages.length - 1]), source: "assistant" };
-    return { text: deepText(threadRoot()), source: "thread" };
-  }
-  const answerTail = () => lastAnswer().text.trim().slice(-4000);
-
-  // Every text that may hold the JSON: answers, code blocks, the conversation.
-  function seoSources() {
-    return [
-      ...assistantMessages().map(messageText),
-      ...deepQueryAll(["pre", "code"], threadRoot()).map((el) => el.textContent || ""),
-      deepText(threadRoot()),
-    ];
-  }
-  const normBlock = (block) => block.replace(/\s+/g, " ").trim();
-  // JSON blocks already on the page before sending (never taken as the answer).
-  function seoSnapshot() {
-    const blocks = new Set();
-    for (const text of seoSources()) for (const b of jsonCandidates(fixQuotes(text))) blocks.add(normBlock(b));
-    return { blocks };
-  }
-  const EMPTY_SNAPSHOT = { blocks: new Set() };
-  // The newest valid SEO JSON written after the snapshot, or null.
-  function findSeo(before) {
-    for (const text of seoSources()) {
-      for (const block of jsonCandidates(fixQuotes(text)).reverse()) {
-        if (before.blocks.has(normBlock(block))) continue;
-        const data = parseLoose(block);
-        if (data && typeof data === "object" && realTitle(data.title)) return cleanSeo(data);
-      }
-    }
-    return null;
-  }
-
-  // ---- JSON helpers -------------------------------------------------------------
-  const fixQuotes = (text) => String(text || "").replace(/[“”„″]/g, '"');
-  // "..." is the placeholder of the prompt's template, never a real title.
-  const realTitle = (title) => String(title || "").replace(/[.…\s]/g, "") !== "";
-  function jsonCandidates(text) {
-    const found = [];
-    for (let i = text.indexOf("{"); i >= 0; i = text.indexOf("{", i + 1)) {
-      let depth = 0, inStr = false, esc = false;
-      for (let j = i; j < text.length; j++) {
-        const ch = text[j];
-        if (inStr) { if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false; continue; }
-        if (ch === '"') inStr = true;
-        else if (ch === "{") depth++;
-        else if (ch === "}" && --depth === 0) { found.push(text.slice(i, j + 1)); break; }
-      }
-    }
-    return found.filter((c) => /"title"/.test(c));
-  }
-  // Raw line breaks / tabs inside JSON strings → escaped (JSON.parse refuses them).
-  function escapeInStrings(block) {
-    let out = "", inStr = false, esc = false;
-    for (const ch of block) {
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === "\\") esc = true;
-        else if (ch === '"') inStr = false;
-        else if (ch === "\n") { out += "\\n"; continue; }
-        else if (ch === "\r") continue;
-        else if (ch === "\t") { out += "\\t"; continue; }
-      } else if (ch === '"') inStr = true;
-      out += ch;
-    }
-    return out;
-  }
-  function parseLoose(block) {
-    const fixed = escapeInStrings(block).replace(/,\s*([}\]])/g, "$1");
-    for (const t of [block, fixed]) { try { return JSON.parse(t); } catch (_) { /* next */ } }
-    return null;
-  }
-  // Same rules as listings.clean_seo on the server: 1 title ≤ 140, 3 tags.
-  function cleanSeo(data) {
-    let title = String(data.title || "").replace(/\s+/g, " ").trim();
-    if (title.length > 140) title = title.slice(0, 140).replace(/\s+\S*$/, "").replace(/[ ,|-]+$/, "");
-    let tags = data.tags || data.keywords || [];
-    if (typeof tags === "string") tags = tags.split(",");
-    tags = [...new Set(tags.map((t) => String(t).replace(/#/g, "").replace(/\s+/g, " ").trim().toLowerCase())
-      .filter((t) => t.replace(/[.…]/g, "")))].slice(0, 3);
-    return { title, tags, description: String(data.description || "").trim() };
-  }
-
-  // ---- asking for the SEO in the current chat -------------------------------------
-  // waitFor() also runs on every POD_TICK (every 2 s from background.js):
-  // Chrome slows the timers of a background tab down to about once a minute.
-  // Until the answer is complete: Stop gone, last answer's text unchanged for
-  // 1.2 s — and, while the JSON has not shown up yet, up to 6 s more.
-  async function waitAnswerDone(before, { timeout = 60000 } = {}) {
-    let lastText = null;
-    let stableSince = Date.now();
-    const sentAt = Date.now();
-    const done = () => {
-      const { text } = lastAnswer();
-      if (text !== lastText) { lastText = text; stableSince = Date.now(); return false; }
-      if (stopShown()) return false;
-      if (Date.now() - sentAt < 3000) return false; // the answer has not started yet
-      const still = Date.now() - stableSince;
-      if (still < ANSWER_STABLE_MS) return false;
-      return findSeo(before) || still >= 6000;
-    };
-    try {
-      await waitFor(done, { timeout, label: "ChatGPT trả lời xong" });
-    } catch (_) {
-      log(`trả lời chưa xong sau ${Math.round(timeout / 1000)}s — đọc phần đã có`);
-    }
-  }
-
-  async function sendInChat(prompt) {
-    const editor = await waitFor(() => query(SEL.editor), { timeout: 15000, label: "ô nhập liệu ChatGPT" });
-    clearEditor(editor);
-    await typePrompt(editor, prompt);
-    const before = seoSnapshot();
-    await send(editor);
-    return before;
-  }
-
-  // After sending: the SEO, or one short reminder in the same chat. Returns
-  // the SEO as JSON text (the web app reads it), or the end of ChatGPT's last
-  // answer when there is still no JSON (the server keeps it to debug).
-  async function collectSeo(before) {
-    await waitAnswerDone(before, { timeout: 75000 });
-    let seo = findSeo(before);
-    if (!seo) {
-      log(`chưa thấy JSON SEO (câu trả lời: ${answerTail().length} ký tự) → nhắc lại`);
-      progress("Chưa có JSON SEO — nhắc ChatGPT xuất JSON...");
-      const again = await sendInChat(SEO_REMINDER);
-      await waitAnswerDone(again, { timeout: 45000 });
-      seo = findSeo(again) || findSeo(before);
-    }
-    log(seo ? `SEO: "${seo.title.slice(0, 60)}" · ${seo.tags.length} tags` : `SEO: không thấy JSON (${answerTail().length} ký tự)`);
-    return seo ? JSON.stringify(seo) : answerTail();
-  }
-
-  async function askSeo(prompt) {
-    progress("Đang hỏi Title / Tags / Description (SEO)...");
-    const before = await sendInChat(prompt);
-    return collectSeo(before);
   }
 
   // ---- messages from background.js ------------------------------------------
@@ -1419,7 +1074,7 @@
   // Test harness only (jsdom): pages cannot set this — content scripts run in an isolated world.
   if (typeof window.__POD_TEST_HOOK__ === "function") {
     window.__POD_TEST_HOOK__({
-      waitListingResult, findSeo, seoSnapshot, lastAnswer, snapshotImages, stopShown,
+      snapshotImages,
       setUploads: (list) => { uploads = list; },
       attachImage, waitComposerReady, freshEditor, attachmentSigns,
     });

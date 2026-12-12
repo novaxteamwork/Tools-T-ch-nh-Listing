@@ -48,10 +48,6 @@ STATUS_PENDING = "PENDING"
 STATUS_PROCESSING = "PROCESSING"
 STATUS_COMPLETED = "COMPLETED"
 STATUS_FAILED = "FAILED"
-# "Tạo listing dựa trên Data cào": the photo only feeds one listing — never
-# claimed for design extraction, never cut out, never graded by QA.
-STATUS_SCRAPE = "SCRAPE"
-FLOW_SCRAPE = "scrape"
 
 CUTOUT_RUNNING = "RUNNING"
 CUTOUT_DONE = "DONE"
@@ -500,19 +496,9 @@ class DesignJobStore:
         self._load()
 
     # -- batches ----------------------------------------------------------
-    def create_batch(self, total: int, options: dict | None = None, auto_retry_qa_fail: bool = True,
-                     auto_listing_on_pass: bool = False, flow: str = "studio") -> dict:
-        """``flow``: "auto" (Luồng 1: design → QA → Auto-Clone listing + SEO,
-        no stop), "studio" (Luồng 2: stops at the design; variants by hand) or
-        "scrape" (Tạo listing dựa trên Data cào: photo → listing, no design, no QA)."""
-        flow = flow if flow in ("auto", FLOW_SCRAPE) else "studio"
-        if flow == FLOW_SCRAPE:
-            batch = {"batchId": uuid.uuid4().hex, "total": total, "options": normalize_options(options),
-                     "flow": FLOW_SCRAPE, "autoRetryQaFail": False, "autoListingOnPass": False, "createdAt": _now()}
-            with self._lock:
-                self._batches[batch["batchId"]] = batch
-                self._write_batch(batch)
-            return copy.deepcopy(batch)
+    def create_batch(self, total: int, options: dict | None = None) -> dict:
+        """A batch of photos: ChatGPT extracts each design, Gemini grades it,
+        photos QA did not pass (<= 90) are redone, up to MAX_RUNS runs."""
         batch = {
             "batchId": uuid.uuid4().hex,
             "total": total,
@@ -520,8 +506,6 @@ class DesignJobStore:
             # Lượt chạy are always on (the page's old switch once carried an
             # old batch's "off" over to every new batch, stuck at run 1/3).
             "autoRetryQaFail": True,
-            "flow": flow,
-            "autoListingOnPass": bool(auto_listing_on_pass) or flow == "auto",
             # Lượt chạy (see MAX_RUNS). Batches made before runs existed have no
             # "maxRuns" and are never re-run automatically.
             "run": 1,
@@ -563,20 +547,6 @@ class DesignJobStore:
             self._write_batch(batch)
             return copy.deepcopy(batch)
 
-    def set_batch_listing_settings(self, batch_id: str, auto_listing_on_pass: bool, flow: str | None = None) -> dict:
-        with self._lock:
-            batch = self._batches.get(batch_id)
-            if batch is None:
-                raise AppError("batch_not_found", "Không tìm thấy lô ảnh này.", 404)
-            if batch.get("flow") == FLOW_SCRAPE:  # a Data cào batch never turns into a design batch
-                return copy.deepcopy(batch)
-            if flow in ("auto", "studio"):
-                batch["flow"] = flow
-                auto_listing_on_pass = flow == "auto"
-            batch["autoListingOnPass"] = bool(auto_listing_on_pass)
-            self._write_batch(batch)
-            return copy.deepcopy(batch)
-
     def batch_jobs(self, batch_id: str) -> list[dict]:
         self.recover_stale()
         with self._lock:
@@ -602,10 +572,8 @@ class DesignJobStore:
         batch_id: str | None = None,
         index: int = 0,
         chroma_key: str | None = None,
-        listing_only: bool = False,
     ) -> dict:
-        """Write the PENDING record for an already-saved source image
-        (``listing_only``: a SCRAPE record, the photo of a Data cào listing)."""
+        """Write the PENDING record for an already-saved source image."""
         options = dict(DEFAULT_OPTIONS)
         if batch_id is not None:
             options = self.get_batch(batch_id)["options"]
@@ -615,8 +583,8 @@ class DesignJobStore:
             "batchId": batch_id,
             "index": index,
             "provider": PROVIDER,
-            "status": STATUS_SCRAPE if listing_only else STATUS_PENDING,
-            "prompt": None if listing_only else prompt,
+            "status": STATUS_PENDING,
+            "prompt": prompt,
             # Background ChatGPT is asked to draw on (chroma-key jobs); the
             # extension appends the instruction to a custom popup prompt.
             "chromaKey": chroma_key,
@@ -974,7 +942,7 @@ class DesignJobStore:
         photo extracted and graded, or failed), the photos QA did not pass
         are extracted again in the next run; after the last run (or when all
         passed) the batch stops, each unpassed photo keeping its best attempt.
-        ``keep(job)``: a photo not to redo (e.g. a listing was made from it).
+        ``keep(job)``: a photo not to redo.
         Returns the ids of the photos sent back to ChatGPT."""
         redone: list[str] = []
         with self._lock:
@@ -1003,20 +971,6 @@ class DesignJobStore:
                         self._write(job)
                 self._write_batch(batch)
         return redone
-
-    def phase2_batches(self) -> list[dict]:
-        """Batches whose phase 1 (extraction + QA runs) is over and whose
-        listings were not queued yet (phase 2)."""
-        with self._lock:
-            return [copy.deepcopy(b) for b in self._batches.values()
-                    if b.get("maxRuns") and b.get("runsDone") and not b.get("listingsQueuedAt")]
-
-    def mark_listings_queued(self, batch_id: str) -> None:
-        with self._lock:
-            batch = self._batches.get(batch_id)
-            if batch is not None:
-                batch["listingsQueuedAt"] = _now()
-                self._write_batch(batch)
 
     @staticmethod
     def _run_over(batch: dict, jobs: list[dict]) -> bool:

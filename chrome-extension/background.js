@@ -22,7 +22,6 @@ const LOOP_MS = 1000;
 const POLL_MS = 2500;               // per idle slot: how often to ask for work
 const TICK_MS = 2000;               // wake-up message to busy tabs (timers in background tabs are throttled)
 const JOB_TIMEOUT_MS = 175 * 1000;  // the web app requeues a job after 180 s
-const LISTING_TIMEOUT_MS = 480 * 1000; // listing: image + full answer + SEO (+ reminder) (web app: 510 s)
 const TAB_LOAD_TIMEOUT_MS = 45000;
 const RATE_LIMIT_PAUSE_MS = 30000;
 const ERROR_PAUSE_MS = 5000;        // after a tab-level failure (tab crashed, not logged in...)
@@ -301,7 +300,7 @@ function growSlots(settings, id) {
 async function runSlot(s, settings) {
   const now = Date.now();
   if (s.state === "busy") {
-    const limit = s.listing ? LISTING_TIMEOUT_MS : JOB_TIMEOUT_MS;
+    const limit = JOB_TIMEOUT_MS;
     if (now - s.startedAt > limit) {
       await endJob(s, { error: `Quá ${Math.round(limit / 1000)}s chưa có ảnh kết quả từ ChatGPT` });
     }
@@ -341,13 +340,12 @@ async function runSlot(s, settings) {
   // Custom popup prompt: the job's background rule (chroma key) is appended,
   // so ChatGPT never gets a white-background instruction alone.
   const custom = (settings.prompt || "").trim();
-  const listing = /^LISTING_/.test(job.kind || "");
-  const prompt = !custom || listing ? job.prompt
+  const prompt = !custom ? job.prompt
     : job.backgroundInstruction ? `${custom}\n\n${job.backgroundInstruction}` : custom;
   log(`slot ${s.n} (${s.workerId}) nhận job ${job.jobId} [${job.image.filename}] ` +
     `${job.image.width}x${job.image.height}, ${Math.round((job.image.base64.length * 3) / 4 / 1024)} KB`);
   setSlot(s, {
-    state: "busy", jobId: job.jobId, fileName: listing ? job.fileName : job.image.filename, startedAt: Date.now(), listing,
+    state: "busy", jobId: job.jobId, fileName: job.image.filename, startedAt: Date.now(),
     step: "Đã nhận job", fresh: false, note: null,
   });
   try {
@@ -355,8 +353,8 @@ async function runSlot(s, settings) {
     const reply = await chrome.tabs.sendMessage(s.tabId, {
       type: "POD_RUN_JOB",
       job: {
-        jobId: job.jobId, prompt, image: job.image, images: job.images || null, seoPrompt: job.seoPrompt || null,
-        kind: job.kind || "DESIGN", workerId: s.workerId, fileName: job.fileName || job.image.filename,
+        jobId: job.jobId, prompt, image: job.image,
+        kind: "DESIGN", workerId: s.workerId, fileName: job.image.filename,
         webAppUrl: settings.webAppUrl,
       },
     });
@@ -369,11 +367,11 @@ async function runSlot(s, settings) {
 }
 
 // Report a job's outcome, then clean the tab for the next one.
-async function endJob(s, { image, error, rateLimited, text, textOnly }, pauseMs = 0) {
+async function endJob(s, { image, error, rateLimited }, pauseMs = 0) {
   const jobId = s.jobId;
   if (!jobId) return;
   const settings = await getSettings();
-  setSlot(s, { state: "cleaning", jobId: null, step: null, listing: false, note: "Đang gửi kết quả..." });
+  setSlot(s, { state: "cleaning", jobId: null, step: null, note: "Đang gửi kết quả..." });
   let ok = false;
   let message = error || null;
   try {
@@ -384,13 +382,12 @@ async function endJob(s, { image, error, rateLimited, text, textOnly }, pauseMs 
     } else {
       const reply = await api(
         settings, "/api/extension/submit-result",
-        postJson(image ? { jobId, workerId: s.workerId, image, text }
-          : textOnly ? { jobId, workerId: s.workerId, text } : { jobId, workerId: s.workerId, error })
+        postJson(image ? { jobId, workerId: s.workerId, image } : { jobId, workerId: s.workerId, error })
       );
-      ok = !!image || !!textOnly;
+      ok = !!image;
       if (ok) pool.stats.done++;
       else pool.stats.failed++;
-      log(`slot ${s.n}: job ${jobId} sau ${secs(s.startedAt)} →`, image || textOnly ? "COMPLETED" : `lỗi (${error}) → web app: ${reply.status}`);
+      log(`slot ${s.n}: job ${jobId} sau ${secs(s.startedAt)} →`, image ? "COMPLETED" : `lỗi (${error}) → web app: ${reply.status}`);
     }
   } catch (err) {
     message = `Không gửi được kết quả về Web App: ${err.message}`;
@@ -479,7 +476,7 @@ async function manualSubmit(msg, tabId) {
   }
   const settings = await getSettings();
   await api(settings, "/api/extension/submit-result",
-    postJson({ jobId: last.jobId, workerId: s.workerId, image: await resultImage(msg, tabId), text: msg.text || null }));
+    postJson({ jobId: last.jobId, workerId: s.workerId, image: await resultImage(msg, tabId) }));
   setSlot(s, { lastJob: { ...last, ok: true, error: null } });
   log(`job ${last.jobId} → COMPLETED (gửi muộn bằng 📤)`);
   return { ok: true, jobId: last.jobId };
@@ -522,13 +519,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === "POD_JOB_PROGRESS") {
       setSlot(s, { step: msg.step });
-    } else if (msg.type === "POD_JOB_RESULT" && !msg.imageUrl && !msg.dataUrl && typeof msg.text === "string") {
-      await endJob(s, { text: msg.text, textOnly: true }); // SEO-only listing job
     } else if (msg.type === "POD_JOB_RESULT") {
       setSlot(s, { step: "Đang tải ảnh kết quả..." });
       try {
         const image = await resultImage(msg, tabId);
-        await endJob(s, { image, text: msg.text || null });
+        await endJob(s, { image });
       } catch (err) {
         await endJob(s, { error: err.message });
       }
@@ -1064,7 +1059,7 @@ async function refreshOldTabs() {
         .catch(() => {});
       log(`slot ${s.n}: job ${s.jobId} trả về hàng đợi (Extension reload)`);
     }
-    setSlot(s, { state: "idle", jobId: null, step: null, listing: false, fresh: false, note: null });
+    setSlot(s, { state: "idle", jobId: null, step: null, fresh: false, note: null });
   }
   for (const q of Object.values(pool.qaSlots)) {
     if (q.state === "busy" && q.jobId) {
@@ -1080,7 +1075,7 @@ async function refreshOldTabs() {
   try {
     const reply = await api(settings, "/api/extension/release-profile",
       postJson({ profileInstanceId: await profileId(), reason: "Extension vừa reload" }));
-    const n = reply.released.length + reply.qaReleased.length + reply.listingsReleased.length;
+    const n = reply.released.length + (reply.qaReleased || []).length;
     if (n) log(`Extension reload: trả ${n} job đang làm dở về hàng đợi`);
   } catch (err) {
     log("không báo được Web App để trả job:", err.message);

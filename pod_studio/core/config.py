@@ -24,8 +24,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "POD Extractor AI"
-    app_version: str = "0.4.0"
+    app_name: str = "POD Design Extractor"
+    app_version: str = "1.0.0"
     phase: int = 4
     host: str = "127.0.0.1"
     # Cổng mặc định 8100 (đổi bằng POD_PORT trong .env).

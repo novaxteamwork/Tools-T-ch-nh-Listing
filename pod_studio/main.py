@@ -1,4 +1,4 @@
-"""POD Extractor AI — application entrypoint (Phases 1-2, Mode A post-processing, Mode B AI extraction)."""
+"""POD Design Extractor — tách Design hàng loạt qua ChatGPT, chấm QA bằng Gemini, tải hàng loạt cho Designer."""
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,6 @@ from pathlib import Path
 from urllib.parse import quote
 
 import base64
-import csv
 import io
 import json
 import threading
@@ -45,9 +44,7 @@ from pod_studio.services.design_jobs import (
     CUTOUT_FAILED,
     CUTOUT_RUNNING,
     DEFAULT_OPTIONS,
-    FLOW_SCRAPE,
     PROVIDER,
-    STATUS_SCRAPE,
     QA_FOLLOWUP_PROMPT,
     find_qa_fields,
     QA_PROMPT,
@@ -58,16 +55,6 @@ from pod_studio.services.design_jobs import (
     compress_for_chatgpt,
     decode_image_base64,
     normalize_options,
-)
-from pod_studio.services.listings import (
-    CATEGORIES as LISTING_CATEGORIES,
-    COLORS as LISTING_COLORS,
-    LISTING_AUTO,
-    LISTING_CUSTOM,
-    LISTING_SCRAPE,
-    ListingStore,
-    expand_choices,
-    variant_label,
 )
 from pod_studio.services.chroma_cutout import pick_chroma_key, remove_chroma_background
 from pod_studio.services.design_cutout import DEFAULT_TOLERANCE, remove_flat_background
@@ -115,34 +102,11 @@ class CutoutOptions(BaseModel):
 class BatchCreateBody(BaseModel):
     total: int
     options: dict | None = None
-    autoRetryQaFail: bool = True  # Lượt chạy: redo photos QA did not pass (<= 90), up to 3 runs
-    autoListingOnPass: bool = False
-    flow: str = "studio"   # "auto" = Luồng 1 Auto-Listing, "studio" = Luồng 2, "scrape" = Tạo listing dựa trên Data cào
 
 
 class ReleaseProfileBody(BaseModel):
     profileInstanceId: str
     reason: str | None = None
-
-
-class BatchListingSettingsBody(BaseModel):
-    autoListingOnPass: bool = False
-    flow: str | None = None
-
-
-class ListingCreateBody(BaseModel):
-    """``kind="auto"`` (flow 1), ``kind="custom"`` with ``choices``: lists
-    of ticked options per category (every combination becomes a variant), or
-    ``kind="scrape"``: a listing made from the uploaded product photo only."""
-
-    kind: str
-    choices: dict | None = None
-
-
-class ListingSeoBody(BaseModel):
-    title: str | None = None
-    tags: list[str] | None = None
-    description: str | None = None
 
 
 class BatchQaSettingsBody(BaseModel):
@@ -174,7 +138,6 @@ class SubmitResultBody(BaseModel):
     workerId: str | None = None
     image: str | None = None
     error: str | None = None
-    text: str | None = None   # listing jobs: ChatGPT's SEO answer (JSON)
 
 
 class HeartbeatBody(BaseModel):
@@ -246,44 +209,8 @@ def _normalize_result_png(data: bytes, settings: Settings) -> bytes:
     return buffer.getvalue()
 
 
-LISTING_MAX_TRANSPARENT_SHARE = 0.01
-
-
-def _listing_image_problem(png: bytes) -> str | None:
-    """A listing photo is a newly generated, opaque product mockup. A PNG with
-    a transparent background is the uploaded design echoed back by ChatGPT's
-    page (picked by mistake), never a mockup."""
-    with Image.open(io.BytesIO(png)) as image:
-        if "A" not in image.getbands():
-            return None
-        histogram = image.getchannel("A").histogram()
-        share = sum(histogram[:250]) / max(1, image.width * image.height)
-    if share > LISTING_MAX_TRANSPARENT_SHARE:
-        return (f"ChatGPT trả về ảnh design nền trong suốt ({share:.0%} trong suốt) thay vì ảnh mockup sản phẩm "
-                "— tạo lại")
-    return None
-
-
 # Downloads are sent exactly as they are: no type sniffing, no proxy re-encoding (PNG → JPG).
 _NO_CONVERT = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store, no-transform"}
-
-
-def _same_photo_problem(png: bytes, source: Path) -> str | None:
-    """Data cào: ChatGPT's page sometimes shows the uploaded product photo
-    again; that is not a new listing photo."""
-    def tiny(image: Image.Image) -> list[int]:
-        return np.asarray(image.convert("L").resize((24, 24), Image.BILINEAR), dtype=np.int16).ravel().tolist()
-    try:
-        with Image.open(io.BytesIO(png)) as a, Image.open(source) as b:
-            ra, rb = a.width / a.height, b.width / b.height
-            if abs(ra - rb) > 0.02:
-                return None
-            diff = sum(abs(x - y) for x, y in zip(tiny(a), tiny(b))) / (24 * 24)
-    except Exception:  # never reject a result over the check itself
-        return None
-    if diff < 6:
-        return "ChatGPT trả về lại đúng ảnh sản phẩm đã upload thay vì ảnh listing mới — tạo lại"
-    return None
 
 
 def _check_storage(settings: Settings) -> dict[str, bool]:
@@ -367,7 +294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Tool tạo Listing bằng AI (ChatGPT): tách Design hàng loạt qua ChatGPT, QA bằng Gemini, Auto-Listing / Custom Studio.",
+        description="Tool tách Design hàng loạt cho Designer: ChatGPT tách Design, Gemini chấm QA (Đạt > 90, tối đa 3 lượt), chọn & tải PNG trong suốt 300 DPI.",
         lifespan=lifespan,
     )
 
@@ -375,7 +302,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.local_engine = LocalRemovalEngine(settings)
     app.state.post_processor = PostProcessor(settings)
     app.state.design_jobs = DesignJobStore(settings)
-    app.state.listings = ListingStore(settings.storage_dir / "listings", settings.output_dir)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=CORS_ORIGIN_REGEX,
@@ -468,8 +394,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return None
 
     def _pending_count(store) -> int:
-        # Design jobs + listing jobs: both are done by the ChatGPT tabs.
-        return store.counts().get("PENDING", 0) + app.state.listings.pending_count()
+        return store.counts().get("PENDING", 0)
     app.state.extension_legacy_seen = None
     processing_slots = threading.BoundedSemaphore(max(1, settings.design_processing_workers))
 
@@ -569,16 +494,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _advance_runs(store)
         batch = store.get_batch(batch_id)
         jobs = store.batch_jobs(batch_id)
-        listings: ListingStore = app.state.listings
-        listings.recover_stale()
-        for job in jobs:
-            # Luồng 1 never stops: catches designs that finished QA by any path.
-            if batch.get("autoListingOnPass") and _auto_listing_due(job, batch) and not listings.auto_for(job["jobId"]):
-                try:
-                    _auto_listing(store, job, batch)
-                except Exception:
-                    logger.exception("auto listing failed | design=%s", job["jobId"])
-            job["listings"] = listings.for_design(job["jobId"])
         return {
             "batch": batch,
             "counts": store.counts(batch_id),
@@ -590,33 +505,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _advance_runs(store: DesignJobStore) -> list[str]:
         """Lượt chạy: a batch whose run is over sends the photos QA did not
-        pass (<= 90) back to ChatGPT, up to 3 runs. A photo a listing was
-        already made from (by hand) stays as it is."""
-        listings: ListingStore = app.state.listings
+        pass (<= 90) back to ChatGPT, up to 3 runs."""
         try:
-            redone = store.advance_runs(keep=lambda job: bool(listings.for_design(job["jobId"])))
+            redone = store.advance_runs()
         except Exception:  # never break polling / QA over the run loop
             logger.exception("advance runs failed")
             return []
         if redone:
             logger.info("next run | %d photo(s) back to ChatGPT: %s", len(redone), ", ".join(redone))
-        _start_phase2(store)
         return redone
-
-    def _start_phase2(store: DesignJobStore) -> None:
-        """Pha 2: a batch whose Pha 1 just ended gets its listings queued, all
-        at once (works with the page closed: called from the extension polls)."""
-        for batch in store.phase2_batches():
-            queued = 0
-            if batch.get("autoListingOnPass"):
-                for job in store.batch_jobs(batch["batchId"]):
-                    try:
-                        queued += 1 if _auto_listing(store, job, batch) else 0
-                    except Exception:
-                        logger.exception("auto listing failed | design=%s", job["jobId"])
-            store.mark_listings_queued(batch["batchId"])
-            logger.info("phase 2 | batch=%s | runs %s/%s done | %d listing(s) queued",
-                        batch["batchId"], batch.get("run"), batch.get("maxRuns"), queued)
 
     def _active_workers(workers: dict | None = None) -> list[dict]:
         cutoff = time.time() - 30
@@ -634,7 +531,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "invalid_batch_size", f"Mỗi lô từ 1 đến {settings.max_batch_size} ảnh.", 400
             )
         store: DesignJobStore = request.app.state.design_jobs
-        batch = store.create_batch(body.total, body.options, body.autoRetryQaFail, body.autoListingOnPass, body.flow)
+        batch = store.create_batch(body.total, body.options)
         logger.info("batch created | batch=%s | total=%d | options=%s", batch["batchId"], body.total, batch["options"])
         return batch
 
@@ -659,11 +556,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 store.start_cutout(job["jobId"])
                 background.add_task(run_in_threadpool, _process_design, store, job["jobId"])
                 reprocessed += 1
-            elif job["status"] == STATUS_SCRAPE:  # Data cào: a failed listing goes back to the queue
-                item = request.app.state.listings.scrape_for(job["jobId"])
-                if item and item["status"] == "FAILED":
-                    request.app.state.listings.rerun(item["listingId"])
-                    retried += 1
         return {"retried": retried, "reprocessed": reprocessed}
 
     @app.post("/api/batches/{batch_id}/reprocess", tags=["design-jobs"])
@@ -868,7 +760,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise AppError("invalid_batch_id", "batchId không hợp lệ.", 400)
             store.get_batch(batch_id)  # 404 when unknown
         batch = store.get_batch(batch_id) if batch_id else None
-        listing_only = bool(batch and batch.get("flow") == FLOW_SCRAPE)
         method = (batch["options"] if batch else DEFAULT_OPTIONS).get("method")
         prompt = build_prompt(prompt_hint, settings.max_prompt_hint_chars)  # checks the hint early
         job_id = store.new_job_id()
@@ -889,7 +780,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             upload.unlink()
             size = source.stat().st_size
             chroma_key = None
-            if method == "chroma" and not listing_only:
+            if method == "chroma":
                 # Background colour that contrasts with this photo's artwork.
                 chroma_key = await run_in_threadpool(pick_chroma_key, source)
                 prompt = build_prompt(prompt_hint, settings.max_prompt_hint_chars, chroma_key)
@@ -903,10 +794,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 batch_id=batch_id,
                 index=index,
                 chroma_key=chroma_key,
-                listing_only=listing_only,
             )
-            if listing_only:  # Tạo listing dựa trên Data cào: straight to the listing queue
-                request.app.state.listings.create(job, LISTING_SCRAPE)
         except Exception:
             store.discard(job_id)
             raise
@@ -1007,23 +895,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "jobId": job["jobId"] if job else None,
         }
         if job is None:
-            # No design waiting: a listing job (never before a design job).
-            listings: ListingStore = request.app.state.listings
-            listings.recover_stale()
-            item = listings.claim_next(workerId)
-            if item is not None:
-                app.state.extension_workers[workerId]["jobId"] = item["listingId"]
-                try:
-                    payload = await run_in_threadpool(_listing_payload, store, item)
-                except Exception as exc:  # design files gone
-                    if item["phase"] == "seo":
-                        listings.complete_seo(item["listingId"], None, workerId, error=str(exc))
-                    else:
-                        listings.fail(item["listingId"], f"Không đọc được ảnh Design / mockup: {exc}", workerId)
-                    return {"job": None, "pending": _pending_count(store)}
-                logger.info("listing job claimed | listing=%s | %s/%s | design=%s | worker=%s",
-                            item["listingId"], item["kind"], item["phase"], item["designJobId"], workerId)
-                return {"job": payload, "pending": _pending_count(store)}
             return {"job": None, "pending": _pending_count(store)}
         logger.info(
             "design job claimed | job=%s | batch=%s #%s | worker=%s | attempt=%d",
@@ -1067,19 +938,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "supported": _version_tuple(version) >= MIN_EXTENSION_VERSION,
             "locked": bool(holder),
             "activeProfile": holder or (pid if body.running or body.busyTabs else _active_profile()),
-            "pending": counts.get("PENDING", 0) + request.app.state.listings.pending_count(),
+            "pending": counts.get("PENDING", 0),
             "processing": counts.get("PROCESSING", 0),
         }
 
     @app.post("/api/extension/release-profile", tags=["extension"])
     async def extension_release_profile(request: Request, body: ReleaseProfileBody):
-        """Extension reloaded / updated: the jobs its tabs held (design,
-        listing, QA) go back to the queue at once."""
+        """Extension reloaded / updated: the jobs its tabs held (design, QA)
+        go back to the queue at once."""
         if not re.fullmatch(r"[A-Za-z0-9]{1,32}", body.profileInstanceId):
             raise AppError("invalid_profile", "profileInstanceId không hợp lệ.", 400)
         reason = body.reason or "Extension vừa reload"
         result = request.app.state.design_jobs.release_profile(body.profileInstanceId, reason)
-        result["listingsReleased"] = request.app.state.listings.release_profile(body.profileInstanceId, reason)
         for worker in [w for w in app.state.extension_workers if w.startswith(f"{body.profileInstanceId}-")]:
             app.state.extension_workers.pop(worker, None)
         logger.info("profile released | profile=%s | %s", body.profileInstanceId, result)
@@ -1121,38 +991,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ``error``: the tab gave up → back to the queue (≤ 2 times) or FAILED.
         """
         store: DesignJobStore = request.app.state.design_jobs
-        listings: ListingStore = request.app.state.listings
-        if listings.has(body.jobId):
-            if listings.seo_busy(body.jobId) and not body.image:
-                item = listings.complete_seo(body.jobId, body.text, body.workerId, error=body.error)
-                logger.info("listing seo | listing=%s | worker=%s | seo=%s", body.jobId, body.workerId, item["seoStatus"])
-                return {"jobId": body.jobId, "status": item["status"], "seoStatus": item["seoStatus"]}
-            if body.image:
-                data = decode_image_base64(body.image, settings.max_upload_bytes)
-                png = await run_in_threadpool(_normalize_result_png, data, settings)
-                with Image.open(io.BytesIO(png)) as probe:
-                    size = probe.size
-                problem = await run_in_threadpool(_listing_image_problem, png)
-                current = listings.raw(body.jobId)
-                if not problem and current["kind"] == LISTING_SCRAPE:
-                    source = store.image_path(store.get(current["designJobId"]))
-                    problem = await run_in_threadpool(_same_photo_problem, png, source)
-                if problem:
-                    current = listings.raw(body.jobId)
-                    item = listings.fail(body.jobId, problem, body.workerId) if current["status"] == "PROCESSING" \
-                        else listings.get(body.jobId)
-                    logger.warning("listing image rejected | listing=%s | worker=%s | now=%s | %s",
-                                   body.jobId, body.workerId, item["status"], problem)
-                    return {"jobId": body.jobId, "status": item["status"], "rejected": problem}
-                item = listings.complete(body.jobId, png, size, body.workerId, body.text)
-                logger.info("listing job completed | listing=%s | worker=%s | seo=%s",
-                            body.jobId, body.workerId, item["seoFound"])
-            elif body.error:
-                item = listings.fail(body.jobId, body.error, body.workerId)
-                logger.warning("listing job error | listing=%s | now=%s | %s", body.jobId, item["status"], body.error)
-            else:
-                raise AppError("missing_result", "Cần gửi 'image' hoặc 'error'.", 400)
-            return {"jobId": body.jobId, "status": item["status"]}
         if body.image:
             data = decode_image_base64(body.image, settings.max_upload_bytes)
             png = await run_in_threadpool(_normalize_result_png, data, settings)
@@ -1176,323 +1014,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """A tab hit ChatGPT's rate limit: the job goes back to the queue
         (not counted as a retry) and that tab pauses."""
         store: DesignJobStore = request.app.state.design_jobs
-        if request.app.state.listings.has(body.jobId):
-            item = request.app.state.listings.release(body.jobId, body.workerId, body.reason or "ChatGPT giới hạn tốc độ")
-            return {"jobId": body.jobId, "status": item["status"]}
         job = store.release(body.jobId, body.workerId, body.reason or "ChatGPT giới hạn tốc độ")
         logger.warning("design job released | job=%s | worker=%s | reason=%s", body.jobId, body.workerId, body.reason)
         return {"jobId": job["jobId"], "status": job["status"]}
 
-    # ---- Listings: product photos + SEO under each design (2 flows) ------------
     def _design_ready(job: dict) -> bool:
         return job.get("status") == "COMPLETED" and (job.get("cutout") or {}).get("status") == CUTOUT_DONE
 
-    def _has_product(job: dict) -> bool:
-        """Something to download: a finished design, or a Data cào photo with a listing image."""
-        if _design_ready(job):
-            return True
-        listings: ListingStore = app.state.listings
-        return job.get("status") == STATUS_SCRAPE and any(i.get("result") for i in listings.for_design(job["jobId"]))
-
     def _design_path(job: dict) -> Path:
         return settings.output_dir / f"{job['cutout']['final']['id']}.png"
-
-    def _qa_passed(job: dict) -> bool:
-        qa = job.get("qa") or {}
-        return qa.get("status") == "QA_DONE" and (qa.get("result") or {}).get("verdict") == "PASS"
-
-    def _png_for_chatgpt(path: Path, max_side: int = 1600) -> tuple[bytes, int, int]:
-        """The transparent design, at most 1600 px (ChatGPT's upload limit is
-        far above; a smaller file uploads faster)."""
-        with Image.open(path) as im:
-            im = im.convert("RGBA")
-            im.thumbnail((max_side, max_side), Image.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, "PNG")
-            return buf.getvalue(), im.width, im.height
-
-    def _listing_payload(store: DesignJobStore, item: dict) -> dict:
-        """Job for a ChatGPT tab: Image 1 = design PNG (+ Image 2 = the
-        original mockup for Auto-Clone), the image prompt and the SEO prompt.
-        SEO phase: the listing photo + the SEO prompt, text answer only."""
-        job = store.get(item["designJobId"])
-        label = f"{job['image'].get('filename') or 'design'} — {variant_label(item.get('variant'))}"
-        if item.get("phase") == "seo":
-            listings: ListingStore = app.state.listings
-            with Image.open(listings.image_path(item)) as im:
-                im = im.convert("RGB")
-                im.thumbnail((1024, 1024), Image.LANCZOS)
-                buf = io.BytesIO()
-                im.save(buf, "JPEG", quality=88)
-                w, h = im.size
-            photo = {"base64": base64.b64encode(buf.getvalue()).decode(), "mimeType": "image/jpeg",
-                     "filename": "listing_photo.jpg", "width": w, "height": h}
-            return {"jobId": item["listingId"], "kind": "LISTING_SEO", "designJobId": item["designJobId"],
-                    "prompt": listings.seo_prompt_for(item), "seoPrompt": None, "image": photo, "images": [photo],
-                    "fileName": f"{label} (SEO)"}
-        if item["kind"] == LISTING_SCRAPE:
-            # Data cào: the product photo is the only input (no design, no QA).
-            photo = store.image_path(job)
-            with Image.open(photo) as im:
-                pw, ph = im.size
-            ext = "png" if photo.suffix.lower() == ".png" else "jpg"
-            image = {"base64": base64.b64encode(photo.read_bytes()).decode(),
-                     "mimeType": "image/png" if ext == "png" else "image/jpeg",
-                     "filename": f"anh_san_pham.{ext}", "width": pw, "height": ph}
-            return {"jobId": item["listingId"], "kind": item["kind"], "designJobId": item["designJobId"],
-                    "prompt": item["prompt"], "seoPrompt": item["seoPrompt"], "image": image, "images": [image],
-                    "fileName": f"{job['image'].get('filename') or 'ảnh'} — Data cào"}
-        if not _design_ready(job):
-            raise AppError("design_not_ready", "Design chưa tách nền xong.", 409)
-        design, w, h = _png_for_chatgpt(_design_path(job))
-        images = [{"base64": base64.b64encode(design).decode(), "mimeType": "image/png",
-                   "filename": "1_design.png", "width": w, "height": h}]
-        if item["kind"] == LISTING_AUTO:
-            mockup = store.image_path(job)
-            with Image.open(mockup) as im:
-                mw, mh = im.size
-            ext = "png" if mockup.suffix.lower() == ".png" else "jpg"
-            images.append({"base64": base64.b64encode(mockup.read_bytes()).decode(),
-                           "mimeType": "image/png" if ext == "png" else "image/jpeg",
-                           "filename": f"2_mockup_goc.{ext}", "width": mw, "height": mh})
-        return {
-            "jobId": item["listingId"],
-            "kind": item["kind"],
-            "designJobId": item["designJobId"],
-            "prompt": item["prompt"],
-            "seoPrompt": item["seoPrompt"],
-            "image": images[0],
-            "images": images,
-            "fileName": label,
-        }
-
-    def _phase1_over(batch: dict) -> bool:
-        """Pha 1 (every photo extracted + graded, unpassed ones redone, up to
-        3 runs) is over for the batch. Batches made before runs: no phase 1."""
-        return not batch.get("maxRuns") or bool(batch.get("runsDone"))
-
-    def _auto_listing_due(job: dict, batch: dict | None = None) -> bool:
-        """Luồng 1 makes the listing by itself only in Pha 2 — once the whole
-        batch's Pha 1 is over — and only for a real QA PASS (> 90). A photo
-        still not passed after 3 runs, or that QA could not grade, waits for
-        "Vẫn tạo Listing" (or "Chấm lại")."""
-        if batch is not None and not _phase1_over(batch):
-            return False
-        qa = job.get("qa") or {}
-        return qa.get("status") == "QA_DONE" and (qa.get("result") or {}).get("verdict") == "PASS"
-
-    def _auto_listing(store: DesignJobStore, job: dict, batch: dict | None = None) -> dict | None:
-        """Auto-Clone listing for a design of a Luồng 1 batch (once per design)."""
-        listings: ListingStore = app.state.listings
-        if not job.get("batchId") or not _design_ready(job):
-            return None
-        batch = batch or store.get_batch(job["batchId"])
-        if not _auto_listing_due(job, batch) or listings.auto_for(job["jobId"]):
-            return None
-        if not batch.get("autoListingOnPass"):
-            return None
-        logger.info("auto listing queued | design=%s", job["jobId"])
-        return listings.create(job, LISTING_AUTO)
-
-    @app.get("/api/listing-options", tags=["listings"])
-    async def listing_options():
-        """The variant options of flow 2 (labels as shown, colours with hex)."""
-        return {
-            **{key: list(options) for key, options in LISTING_CATEGORIES.items()},
-            "colorHex": LISTING_COLORS,
-        }
-
-    @app.post("/api/design-jobs/{job_id}/listings", status_code=201, tags=["listings"])
-    async def create_listings(request: Request, job_id: str, body: ListingCreateBody):
-        store: DesignJobStore = request.app.state.design_jobs
-        listings: ListingStore = request.app.state.listings
-        job = store.get(job_id)
-        if body.kind == "scrape" or job["status"] == STATUS_SCRAPE:
-            # Data cào: no design needed; "Tạo lại" makes a new version of the same listing.
-            existing = listings.scrape_for(job_id)
-            created = [listings.rerun(existing["listingId"]) if existing else listings.create(job, LISTING_SCRAPE)]
-            return {"created": created, "listings": listings.for_design(job_id)}
-        if not _design_ready(job):
-            raise AppError("design_not_ready", "Design chưa tách nền xong — chưa tạo được listing.", 409)
-        if body.kind == "auto":
-            existing = listings.auto_for(job_id)
-            created = [listings.rerun(existing["listingId"]) if existing else listings.create(job, LISTING_AUTO)]
-        elif body.kind == "custom":
-            created = [listings.create(job, LISTING_CUSTOM, v) for v in expand_choices(body.choices or {})]
-        else:
-            raise AppError("invalid_kind", "kind phải là 'auto' hoặc 'custom'.", 400)
-        return {"created": created, "listings": listings.for_design(job_id)}
-
-    @app.post("/api/batches/{batch_id}/listings", status_code=201, tags=["listings"])
-    async def create_batch_listings(request: Request, batch_id: str, body: ListingCreateBody):
-        """"Áp dụng cấu hình này cho tất cả Design đạt PASS": the same
-        variants for every design of the batch that QA scored PASS."""
-        if not JOB_ID_RE.fullmatch(batch_id):
-            raise AppError("invalid_batch_id", "batchId không hợp lệ.", 400)
-        store: DesignJobStore = request.app.state.design_jobs
-        listings: ListingStore = request.app.state.listings
-        designs = [j for j in store.batch_jobs(batch_id) if _design_ready(j) and _qa_passed(j)]
-        if not designs:
-            raise AppError("nothing_to_do", "Chưa có Design nào được QA chấm Đạt (PASS) trong lô này.", 404)
-        variants = expand_choices(body.choices or {}) if body.kind == "custom" else [None]
-        count = 0
-        for job in designs:
-            for variant in variants:
-                if variant is None:
-                    if listings.auto_for(job["jobId"]):
-                        continue
-                    listings.create(job, LISTING_AUTO)
-                else:
-                    listings.create(job, LISTING_CUSTOM, variant)
-                count += 1
-        return {"designs": len(designs), "created": count}
-
-    @app.post("/api/batches/{batch_id}/listing-settings", tags=["listings"])
-    async def batch_listing_settings(request: Request, batch_id: str, body: BatchListingSettingsBody):
-        """Switch "Tự động chạy Luồng 1 khi QA đạt PASS"; turning it on also
-        queues flow 1 for the designs that already passed."""
-        store: DesignJobStore = request.app.state.design_jobs
-        batch = store.set_batch_listing_settings(batch_id, body.autoListingOnPass, body.flow)
-        queued = 0
-        if batch["autoListingOnPass"]:
-            for job in store.batch_jobs(batch_id):
-                if _auto_listing(store, job):
-                    queued += 1
-        return {"batch": batch, "queued": queued}
-
-    @app.post("/api/listings/{listing_id}/rerun", tags=["listings"])
-    async def rerun_listing(request: Request, listing_id: str):
-        return request.app.state.listings.rerun(listing_id)
-
-    @app.post("/api/listings/{listing_id}/seo", tags=["listings"])
-    async def rewrite_listing_seo(request: Request, listing_id: str):
-        """"✨ Viết lại SEO": ChatGPT looks at the listing photo again."""
-        return request.app.state.listings.rewrite_seo(listing_id)
-
-    @app.patch("/api/listings/{listing_id}", tags=["listings"])
-    async def edit_listing_seo(request: Request, listing_id: str, body: ListingSeoBody):
-        return request.app.state.listings.update_seo(listing_id, body.model_dump())
-
-    @app.delete("/api/listings/{listing_id}", tags=["listings"])
-    async def delete_listing(request: Request, listing_id: str):
-        request.app.state.listings.delete(listing_id)
-        return {"deleted": listing_id}
-
-    def _listing_file_stem(job: dict, item: dict, n: int) -> str:
-        stem = _safe_stem(job["image"].get("filename") or "design")
-        if item["kind"] == LISTING_AUTO:
-            return f"{stem}_Listing_Auto"
-        if item["kind"] == LISTING_SCRAPE:
-            return f"{stem}_Listing_Data"
-        label = re.sub(r"[^A-Za-z0-9]+", "-", variant_label(item.get("variant"))
-                       .replace("Dễ thương", "De-thuong").replace("Áo treo", "Ao-treo").replace("Nền gạch", "Nen-gach")
-                       .replace("Trải thảm", "Trai-tham").replace("Áo gấp", "Ao-gap").replace("Người mẫu mặc", "Nguoi-mau")).strip("-")
-        return f"{stem}_Variant_{n:02d}_{label}"[:150]
-
-    @app.get("/api/listings/{listing_id}/image", tags=["listings"])
-    async def listing_image(request: Request, listing_id: str, format: str = "png", download: bool = False,
-                            v: str | None = None):
-        listings: ListingStore = request.app.state.listings
-        item = listings.raw(listing_id)
-        path = listings.image_path(item)
-        if not path or not path.is_file():
-            raise AppError("image_not_found", "Listing này chưa có ảnh.", 404)
-        name = _safe_stem(item.get("fileName") or "listing") + (
-            "_Listing_Auto" if item["kind"] == LISTING_AUTO else "_Listing_Data" if item["kind"] == LISTING_SCRAPE
-            else "_" + re.sub(r"[^A-Za-z0-9]+", "-", variant_label(item.get("variant"))).strip("-"))
-        if format == "jpg":
-            def _jpg() -> bytes:
-                with Image.open(path) as im:
-                    buf = io.BytesIO()
-                    im.convert("RGB").save(buf, "JPEG", quality=92)
-                    return buf.getvalue()
-            data = await run_in_threadpool(_jpg)
-            headers = {"Content-Disposition": f'attachment; filename="{name}.jpg"'} if download else {}
-            return Response(data, media_type="image/jpeg", headers=headers)
-        return FileResponse(path, media_type="image/png", filename=f"{name}.png" if download else None)
-
-    def _product_files(store: DesignJobStore, job: dict, prefix: str = "") -> tuple[list[tuple[Path, str]], list[list[str]]]:
-        """Design_300DPI.png (Data cào: the product photo) + flow-1 image + every
-        flow-2 image, and the CSV rows."""
-        listings: ListingStore = app.state.listings
-        stem = _safe_stem(job["image"].get("filename") or "design")
-        if _design_ready(job):
-            files = [(_design_path(job), f"{prefix}{stem}_Design_300DPI.png")]
-        else:
-            source = store.image_path(job)
-            files = [(source, f"{prefix}{stem}_Anh_mau{source.suffix.lower()}")]
-        rows = []
-        n = 0
-        for item in listings.for_design(job["jobId"]):
-            path = listings.image_path(item)
-            if item["kind"] == LISTING_CUSTOM:
-                n += 1
-            if not path or not path.is_file():
-                continue
-            name = f"{prefix}{_listing_file_stem(job, item, n)}.png"
-            files.append((path, name))
-            seo = item.get("seo") or {}
-            flow = {LISTING_AUTO: "Auto-Clone", LISTING_SCRAPE: "Data cào"}.get(item["kind"], "Custom")
-            rows.append([stem, name.split("/")[-1], flow,
-                         variant_label(item.get("variant")), seo.get("title", ""), ", ".join(seo.get("tags") or []),
-                         seo.get("description", "")])
-        return files, rows
-
-    def _csv_bytes(rows: list[list[str]]) -> bytes:
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["product", "file", "flow", "variant", "title", "tags", "description"])
-        writer.writerows(rows)
-        return ("\ufeff" + buf.getvalue()).encode("utf-8")  # BOM: Excel opens it as UTF-8
-
-    @app.get("/api/design-jobs/{job_id}/product-zip", tags=["listings"])
-    async def product_zip(request: Request, job_id: str):
-        """"Tải trọn bộ Sản phẩm này": design 300 DPI + all listing images +
-        listing_info.csv (titles, tags, descriptions as edited)."""
-        store: DesignJobStore = request.app.state.design_jobs
-        job = store.get(job_id)
-        if not _has_product(job):
-            raise AppError("design_not_ready", "Design chưa tách nền xong.", 409)
-        files, rows = _product_files(store, job)
-        zip_path = settings.temp_dir / f"product-{job_id[:8]}-{uuid.uuid4().hex[:8]}.zip"
-
-        def _build() -> None:
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for path, name in files:
-                    archive.write(path, name)
-                archive.writestr("listing_info.csv", _csv_bytes(rows))
-
-        await run_in_threadpool(_build)
-        stem = _safe_stem(job["image"].get("filename") or "design")
-        return FileResponse(zip_path, media_type="application/zip", filename=f"{stem}-san-pham.zip",
-                            background=StarletteBackgroundTask(zip_path.unlink, missing_ok=True))
-
-    @app.get("/api/batches/{batch_id}/full-zip", tags=["listings"])
-    async def batch_full_zip(request: Request, batch_id: str):
-        """"Tải toàn bộ Lô": one folder per design (design + listings) and
-        one listing_info.csv for the whole batch."""
-        if not JOB_ID_RE.fullmatch(batch_id):
-            raise AppError("invalid_batch_id", "batchId không hợp lệ.", 400)
-        store: DesignJobStore = request.app.state.design_jobs
-        jobs = [j for j in store.batch_jobs(batch_id) if _has_product(j)]
-        if not jobs:
-            raise AppError("nothing_to_download", "Chưa có Design / Listing nào hoàn tất trong lô này.", 404)
-        zip_path = settings.temp_dir / f"batch-full-{batch_id[:8]}-{uuid.uuid4().hex[:8]}.zip"
-
-        def _build() -> None:
-            all_rows = []
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for job in sorted(jobs, key=lambda j: j.get("index", 0)):
-                    folder = f"{job.get('index', 0) + 1:03d}_{_safe_stem(job['image'].get('filename') or 'design')}/"
-                    files, rows = _product_files(store, job, folder)
-                    for path, name in files:
-                        archive.write(path, name)
-                    all_rows += rows
-                archive.writestr("listing_info.csv", _csv_bytes(all_rows))
-
-        await run_in_threadpool(_build)
-        return FileResponse(zip_path, media_type="application/zip", filename=f"pod-lo-{batch_id[:8]}-tron-bo.zip",
-                            background=StarletteBackgroundTask(zip_path.unlink, missing_ok=True))
 
     # ---- Gemini QA queue (independent of the ChatGPT queue) ---------------
     def _design_on_gray(final_png: Path, max_side: int = 1600) -> bytes:
@@ -1597,8 +1127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             verdict = job["qa"]["result"]["verdict"]
             logger.info("qa done | job=%s | file=%s | worker=%s | try %s | score=%s | %s",
                         body.jobId, name, body.workerId, tries, job["qa"]["result"]["score"], verdict)
-            # Not passed (<= 90): redone with the other unpassed photos once the whole run is graded;
-            # listings come in Pha 2, after the batch's last run (see _start_phase2).
+            # Not passed (<= 90): redone with the other unpassed photos once the whole run is graded.
             regenerated = body.jobId in _advance_runs(store)
             return {"jobId": body.jobId, "qa": "QA_DONE", "verdict": verdict, "regenerated": regenerated}
         if not body.error:
@@ -1609,7 +1138,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        body.jobId, name, body.workerId, tries, qa.get("retries", 0), QA_MAX_RETRIES, qa["status"],
                        qa.get("errorLabel"), body.error)
         if qa["status"] == "QA_ERROR":
-            # No score: no listing and no PASS. The page shows the reason (Chấm lại / Vẫn tạo Listing).
+            # No score: never a PASS. The page shows the reason ("Chấm lại").
             _advance_runs(store)
         return {"jobId": job["jobId"], "qa": job["qa"]["status"]}
 

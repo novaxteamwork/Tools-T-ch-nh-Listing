@@ -1,1 +1,1 @@
-"""POD Studio — Web Studio + engine xử lý ảnh (tách nền, hậu kỳ 300 DPI, listing)."""
+"""POD Design Extractor — engine tách Design hàng loạt (ChatGPT), tách nền, hậu kỳ 300 DPI, QA Gemini."""
