@@ -86,6 +86,15 @@ class Settings(BaseSettings):
     design_processing_workers: int = 2
     max_batch_size: int = 100
 
+    # Xuất file: luôn phóng cố định 4x (rộng x4, cao x4, giữ tỷ lệ), PNG RGBA 300 DPI.
+    # upscale_engine: "ai" = Real-ESRGAN x4 (ONNX Runtime, tự tải model ~5 MB lần đầu
+    # vào storage/models/realesrgan/; lỗi model thì tự dùng Lanczos), "lanczos" = không dùng AI.
+    # upscale_threads: số luồng CPU cho AI (0 = tự động).
+    # upscale_prewarm: upscale sẵn ngay sau khi tách nền xong, bấm tải là có file ngay.
+    upscale_engine: str = "ai"
+    upscale_threads: int = 0
+    upscale_prewarm: bool = True
+
     storage_dir: Path = Field(default=BASE_DIR / "storage")
     frontend_dir: Path = Field(default=BASE_DIR / "frontend")
 
@@ -109,6 +118,14 @@ class Settings(BaseSettings):
     def _validate_alpha_visibility_floor(cls, value: int) -> int:
         if not 0 <= value <= 255:
             raise ValueError("alpha_visibility_floor must be within 0-255")
+        return value
+
+    @field_validator("upscale_engine")
+    @classmethod
+    def _validate_upscale_engine(cls, value: str) -> str:
+        value = (value or "ai").strip().lower()
+        if value not in ("ai", "lanczos"):
+            raise ValueError("POD_UPSCALE_ENGINE phải là 'ai' hoặc 'lanczos'")
         return value
 
     @property

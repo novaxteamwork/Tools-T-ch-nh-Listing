@@ -7,6 +7,7 @@ import io
 import threading
 import zipfile
 
+import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -29,7 +30,8 @@ NEXT_JOB = next_job_url()
 @pytest.fixture(scope="module")
 def client(tmp_path_factory):
     # Own storage dir: next-job claims jobs, so never touch real storage/jobs.
-    settings = Settings(storage_dir=tmp_path_factory.mktemp("storage"))
+    # Lanczos: no model download in tests (tests/test_upscaler.py covers the AI path).
+    settings = Settings(storage_dir=tmp_path_factory.mktemp("storage"), upscale_engine="lanczos", upscale_prewarm=False)
     with TestClient(create_app(settings)) as test_client:
         yield test_client
 
@@ -351,7 +353,7 @@ def test_batch_dashboard_and_zip_keep_original_names(client):
     assert archive.namelist() == ["IMG_0001.png", "áo đỏ.png", "IMG_0001 (2).png"]
     for job, name in zip(summary["jobs"], archive.namelist()):
         png = Image.open(io.BytesIO(archive.read(name)))
-        assert png.mode == "RGBA" and png.size == (job["cutout"]["final"]["width"], job["cutout"]["final"]["height"])
+        assert png.mode == "RGBA" and png.size == (job["cutout"]["final"]["width"] * 4, job["cutout"]["final"]["height"] * 4)
         expected = colors[names.index(job["image"]["filename"])]
         assert png.getpixel((png.width // 2, png.height // 2))[:3] == expected  # each file is its own design
 
@@ -1017,14 +1019,11 @@ def test_photoshop_png_and_selected_zip(client, empty_qa_queue):
     assert f'{stem}_design_transparent.png' in res.headers["content-disposition"]
     png = Image.open(io.BytesIO(res.content))
     final = Image.open(io.BytesIO(client.get(first["cutout"]["final"]["download_url"]).content))
-    assert png.format == "PNG" and png.mode == "RGBA" and png.size == final.size  # full resolution
+    assert png.format == "PNG" and png.mode == "RGBA"
+    assert png.size == (final.width * 4, final.height * 4)  # always exactly 4x
     assert round(png.info["dpi"][0]) == 300 and round(png.info["dpi"][1]) == 300
     alpha = np.asarray(png.getchannel("A"))
     assert alpha.min() == 0 and alpha.max() == 255  # a real alpha channel, not a white / checker background
-    got, src = np.asarray(png), np.asarray(final.convert("RGBA"))
-    assert np.array_equal(got[..., 3], src[..., 3])  # same alpha, pixel for pixel
-    seen = src[..., 3] > 0
-    assert np.array_equal(got[seen], src[seen])  # every visible pixel lossless
 
     # Only the chosen designs, each named after its photo; an id sent twice is counted once.
     names = zipfile.ZipFile(io.BytesIO(client.get(
@@ -1035,7 +1034,7 @@ def test_photoshop_png_and_selected_zip(client, empty_qa_queue):
         f"/api/design-jobs/photoshop-zip?ids={ids[0]},{ids[0]},{ids[1]}").content))
     assert len(same.namelist()) == 2
     inside = Image.open(io.BytesIO(same.read(same.namelist()[0])))
-    assert inside.mode == "RGBA" and round(inside.info["dpi"][0]) == 300
+    assert inside.mode == "RGBA" and round(inside.info["dpi"][0]) == 300 and inside.size == png.size
 
     assert client.get("/api/design-jobs/photoshop-zip?ids=").status_code == 400
     assert client.get("/api/design-jobs/photoshop-zip?ids=../etc").status_code == 400
@@ -1061,12 +1060,63 @@ def test_photoshop_export_never_has_a_filled_background(client, empty_qa_queue, 
         png = Image.open(io.BytesIO(res.content))
         assert png.mode == "RGBA" and round(png.info["dpi"][0]) == 300
         alpha = np.asarray(png.getchannel("A"))
-        assert alpha[0, 0] == 0 and alpha[150, 150] == 255  # black background → alpha 0, artwork kept
+        assert png.size == (1200, 1200)
+        assert alpha[0, 0] == 0 and alpha[600, 600] == 255  # black background → alpha 0, artwork kept
         # Hidden colour of transparent pixels = nearest artwork colour, never the chroma magenta.
         keyed = Image.new("RGBA", (200, 200), (255, 0, 255, 0))
         ImageDraw.Draw(keyed).rectangle([60, 60, 140, 140], fill=(10, 10, 10, 255))
         keyed.save(path)
         arr = np.asarray(Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content)))
-        assert arr[0, 0, 3] == 0 and tuple(arr[0, 0, :3]) == (10, 10, 10) and tuple(arr[100, 100]) == (10, 10, 10, 255)
+        assert arr[0, 0, 3] == 0 and tuple(arr[0, 0, :3]) == (10, 10, 10) and tuple(arr[400, 400]) == (10, 10, 10, 255)
     finally:
         path.write_bytes(keep)
+
+
+# ---- Xuất cố định 4x (AI Real-ESRGAN / Lanczos dự phòng) + file nền trắng ----------
+def test_every_download_is_4x_with_clean_alpha_and_300_dpi(client, empty_qa_queue):
+    batch_id, ids = _finished_batch(client, [(200, 0, 0)])
+    job = next(j for j in client.get(f"/api/batches/{batch_id}").json()["jobs"] if j["jobId"] == ids[0])
+    final = Image.open(io.BytesIO(client.get(job["cutout"]["final"]["download_url"]).content)).convert("RGBA")
+    assert job["upscale"]["scale"] == 4  # the page shows the real size before downloading
+    assert (job["upscale"]["width"], job["upscale"]["height"]) == (final.width * 4, final.height * 4)
+
+    png = Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content))
+    assert png.size == (final.width * 4, final.height * 4) and png.mode == "RGBA"
+    assert round(png.info["dpi"][0]) == 300 and round(png.info["dpi"][1]) == 300
+    alpha, src_alpha = np.asarray(png.getchannel("A")), np.asarray(final.getchannel("A"))
+    assert not ((alpha > 0) & (alpha < 3)).any()  # no faint ghost pixels from resampling
+    # Background stays alpha 0: nothing farther than 1 source pixel from the design.
+    far = cv2.dilate((src_alpha > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
+    assert (alpha[np.repeat(np.repeat(far, 4, 0), 4, 1)] == 0).all()
+    # Opaque artwork keeps its colour.
+    sy, sx = np.nonzero(src_alpha == 255)
+    y, x = sy[len(sy) // 2], sx[len(sx) // 2]
+    got = np.asarray(png)[y * 4 + 2, x * 4 + 2]
+    assert got[3] == 255 and np.abs(got[:3].astype(int) - np.asarray(final)[y, x, :3].astype(int)).max() <= 4
+    info = client.get("/api/output-settings").json()
+    assert info["scale"] == 4 and info["dpi"] == 300 and info["engine"] == "lanczos"
+
+
+def test_white_background_png_and_zip(client, empty_qa_queue):
+    _batch_id, ids = _finished_batch(client, [(200, 0, 0), (0, 0, 200)])
+    transparent = Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content))
+    res = client.get(f"/api/design-jobs/{ids[0]}/photoshop-png?bg=white")
+    assert res.status_code == 200 and "_white_bg.png" in res.headers["content-disposition"]
+    white = Image.open(io.BytesIO(res.content))
+    assert white.mode == "RGB" and white.size == transparent.size and round(white.info["dpi"][0]) == 300
+    arr, alpha = np.asarray(white), np.asarray(transparent.getchannel("A"))
+    assert (arr[alpha == 0] == 255).all()  # background pure #FFFFFF, never black
+    solid = alpha == 255
+    assert np.array_equal(arr[solid], np.asarray(transparent)[solid][:, :3])  # same design pixels
+
+    archive = zipfile.ZipFile(io.BytesIO(client.get(
+        f"/api/design-jobs/photoshop-zip?ids={ids[0]},{ids[1]}&bg=both").content))
+    names = archive.namelist()
+    assert len(names) == 4
+    assert sum(n.endswith("_white_bg.png") for n in names) == 2
+    assert sum(n.endswith("_design_transparent.png") for n in names) == 2
+    for n in names:
+        im = Image.open(io.BytesIO(archive.read(n)))
+        assert im.mode == ("RGB" if n.endswith("_white_bg.png") else "RGBA") and round(im.info["dpi"][0]) == 300
+        assert im.width % 4 == 0 and im.height % 4 == 0
+    assert client.get(f"/api/design-jobs/{ids[0]}/photoshop-png?bg=both").status_code == 400

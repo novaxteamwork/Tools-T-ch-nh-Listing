@@ -20,6 +20,8 @@ def settings() -> Settings:
         max_image_dimension=2048,
         max_image_pixels=3_000_000,
         min_image_dimension=16,
+        upscale_engine="lanczos",  # no model download in tests (the AI path has its own tests)
+        upscale_prewarm=False,
     )
 
 

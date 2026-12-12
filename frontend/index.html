@@ -135,11 +135,22 @@
               <button id="pick-none" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100 disabled:opacity-40">Bỏ chọn tất cả</button>
               <span id="pick-count" class="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">Đã chọn 0 Design</span>
               <span class="ml-auto flex flex-wrap gap-1.5">
-                <a id="pick-download" href="#" class="pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white" title="PNG 32-bit RGBA trong suốt, độ phân giải gốc, 300 DPI">Tải Design đã chọn (.ZIP)</a>
+                <a id="pick-download" href="#" class="pointer-events-none rounded-lg bg-slate-300 px-3 py-1.5 font-semibold text-white" title="Phóng 4×, 300 DPI, theo Loại file đang chọn">Tải Design đã chọn (.ZIP)</a>
                 <button id="pick-quick" type="button" disabled class="rounded-lg border border-violet-300 px-3 py-1.5 font-semibold text-violet-700 enabled:hover:bg-violet-50 disabled:opacity-40" title="Tải từng file PNG riêng lẻ (Chrome có thể hỏi cho phép tải nhiều file)">⚡ Tải nhanh từng file</button>
               </span>
             </div>
-            <p class="mt-1 text-[11px] text-slate-500">Mẹo: giữ <b>Shift</b> khi tích để chọn/bỏ cả dải mẫu liên tiếp. File tải về: <code>&lt;tên ảnh&gt;_design_transparent.png</code>.</p>
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
+              <span class="rounded-full bg-indigo-100 px-2.5 py-1 font-semibold text-indigo-800" title="Mọi file tải về (lẻ hay .ZIP) đều được phóng đúng 4 lần: rộng ×4, cao ×4, giữ tỷ lệ, PNG 300 DPI">📐 Xuất cố định 4× · 300 DPI</span>
+              <label class="flex items-center gap-1 font-semibold text-slate-700">🗂️ Loại file:
+                <select id="out-bg" class="rounded-lg border border-slate-300 bg-white px-2 py-1 font-normal">
+                  <option value="transparent">Tách nền trong suốt (PNG RGBA)</option>
+                  <option value="white">Nền trắng #FFFFFF (PNG)</option>
+                  <option value="both">Cả 2 loại</option>
+                </select>
+              </label>
+              <span id="out-summary" class="text-slate-500"></span>
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500">Mẹo: giữ <b>Shift</b> khi tích để chọn/bỏ cả dải mẫu liên tiếp. Tên file: <code>&lt;tên ảnh&gt;_design_transparent.png</code> (trong suốt) · <code>&lt;tên ảnh&gt;_white_bg.png</code> (nền trắng).</p>
           </div>
           <div id="batch-grid" class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3"></div>
         </div>
@@ -192,6 +203,7 @@
       </div>
       <div class="mt-3 flex flex-wrap gap-2">
         <a id="cmp-download" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700" download>Tải PNG trong suốt</a>
+        <a id="cmp-download-white" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50" download>Tải nền trắng</a>
         <button id="cmp-requeue" type="button" class="rounded-lg border border-violet-300 px-4 py-2 text-sm text-violet-700 hover:bg-violet-50 disabled:opacity-40">Gemini chấm lại</button>
       </div>
       <div class="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-slate-200 p-3 text-sm">
@@ -316,14 +328,18 @@
       $("pick-count").className = `rounded-full px-2.5 py-1 font-semibold ${n ? "bg-violet-100 text-violet-800" : "bg-slate-100 text-slate-700"}`;
       const a = $("pick-download");
       const ids = [...picked];
-      a.href = n === 1 ? `/api/design-jobs/${ids[0]}/photoshop-png` : n ? `/api/design-jobs/photoshop-zip?ids=${ids.join(",")}` : "#";
-      a.textContent = n === 1 ? "Tải Design đã chọn (.PNG)" : n ? `Tải ${n} Design đã chọn (.ZIP)` : "Tải Design đã chọn (.ZIP)";
+      const bg = $("out-bg").value;
+      const single = n === 1 && bg !== "both";
+      a.href = single ? designUrl(ids[0], bg) : n ? `/api/design-jobs/photoshop-zip?ids=${ids.join(",")}&bg=${bg}` : "#";
+      const what = { transparent: "Design", white: "ảnh nền trắng", both: "Design + nền trắng" }[bg];
+      a.textContent = single ? `Tải ${what} đã chọn (.PNG)` : n ? `Tải ${n} ${what} đã chọn (.ZIP)` : "Tải Design đã chọn (.ZIP)";
       a.classList.toggle("pointer-events-none", !n);
       a.classList.toggle("bg-slate-300", !n);
       a.classList.toggle("bg-violet-600", !!n);
       a.classList.toggle("hover:bg-violet-700", !!n);
       $("pick-quick").disabled = !n || quick.busy;
-      if (!quick.busy) $("pick-quick").textContent = n ? `⚡ Tải nhanh ${n} file` : "⚡ Tải nhanh từng file";
+      const files = n * ($("out-bg").value === "both" ? 2 : 1);
+      if (!quick.busy) $("pick-quick").textContent = n ? `⚡ Tải nhanh ${files} file` : "⚡ Tải nhanh từng file";
       $("pick-all").disabled = !ready.size || n === ready.size;
       $("pick-none").disabled = !n;
       const passed = readyCards.filter(isPassed).length;
@@ -344,15 +360,17 @@
     // ⚡ Tải nhanh: each chosen design as its own PNG, one after the other
     // (Chrome asks once to allow several downloads from this page).
     async function quickDownload() {
-      const cards = batch.cards.filter((c) => c.job && picked.has(c.job.jobId));
-      if (!cards.length || quick.busy) return;
+      const bg = $("out-bg").value;
+      const urls = batch.cards.filter((c) => c.job && picked.has(c.job.jobId)).flatMap((c) =>
+        (bg === "both" ? ["transparent", "white"] : [bg]).map((kind) => designUrl(c.job.jobId, kind)));
+      if (!urls.length || quick.busy) return;
       quick.busy = true;
       const btn = $("pick-quick");
       btn.disabled = true;
-      for (let i = 0; i < cards.length; i++) {
-        btn.textContent = `Đang tải ${i + 1}/${cards.length}…`;
+      for (let i = 0; i < urls.length; i++) {
+        btn.textContent = `Đang tải ${i + 1}/${urls.length}…`;
         const a = document.createElement("a");
-        a.href = `/api/design-jobs/${cards[i].job.jobId}/photoshop-png`;
+        a.href = urls[i];
         a.download = "";
         document.body.appendChild(a);
         a.click();
@@ -360,9 +378,38 @@
         await new Promise((r) => setTimeout(r, 700));
       }
       quick.busy = false;
-      showResult(`⚡ Đã gửi ${cards.length} file PNG trong suốt tới trình duyệt. Nếu Chrome hỏi "Tải nhiều tệp", hãy bấm Cho phép.`, "success");
+      showResult(`⚡ Đã gửi ${urls.length} file PNG tới trình duyệt. Nếu Chrome hỏi "Tải nhiều tệp", hãy bấm Cho phép.`, "success");
       renderPick();
     }
+
+    // ---- 📐 Xuất cố định 4x + 🗂️ Loại file (áp dụng cho mọi nút tải) ----
+    // Every download is the design upscaled exactly 4x (AI Real-ESRGAN on the
+    // server, Lanczos only if the model cannot be used), PNG 300 DPI.
+    const out = { scale: 4, engine: "ai", ready: false, lastError: null };
+    const designUrl = (jobId, bg) => `/api/design-jobs/${jobId}/photoshop-png?bg=${bg}`;
+    const x4Size = (job) => job && job.upscale ? `${job.upscale.width} × ${job.upscale.height} px` :
+      job && job.cutout && job.cutout.final ? `${job.cutout.final.width * 4} × ${job.cutout.final.height * 4} px` : "";
+    function renderOutSummary() {
+      const ai = out.engine === "ai";
+      $("out-summary").textContent = !ai ? "Phóng 4× bằng Lanczos (POD_UPSCALE_ENGINE=lanczos)"
+        : out.lastError ? `⚠️ AI upscale lỗi, tạm dùng Lanczos: ${out.lastError}` : "AI Real-ESRGAN 4× · upscale sẵn ngay khi tách nền xong";
+      $("out-summary").className = out.lastError ? "text-amber-700" : "text-slate-500";
+    }
+    function onExportChange() {
+      localStorage.setItem("podOutBg", $("out-bg").value);
+      for (const card of batch.cards) renderCard(card);
+      renderPick();
+    }
+    async function loadOutputSettings() {
+      try { Object.assign(out, await (await fetch("/api/output-settings")).json()); } catch (_) { /* defaults */ }
+      $("out-bg").value = localStorage.getItem("podOutBg") || "transparent";
+      renderOutSummary();
+      onExportChange();
+    }
+    $("out-bg").addEventListener("change", onExportChange);
+    setInterval(async () => { // the model loads on first use: keep the status line current
+      try { Object.assign(out, await (await fetch("/api/output-settings")).json()); renderOutSummary(); } catch (_) { /* ignore */ }
+    }, 30000);
 
     // ---- dashboard cards ----
     function makeCard(index, name, thumbUrl) {
@@ -386,7 +433,8 @@
             <p class="st text-slate-500"></p>
             <div class="mt-1 flex flex-wrap items-center gap-1">
               <button type="button" class="qa hidden truncate rounded px-2 py-0.5 text-left font-semibold" title="Xem so sánh song song"></button>
-              <a class="dl hidden rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-700" title="PNG 32-bit trong suốt (RGBA), độ phân giải gốc, 300 DPI">Tải PNG Photoshop</a>
+              <a class="dl hidden rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-700" title="PNG 32-bit trong suốt (RGBA), 300 DPI, phóng 4×">PNG trong suốt</a>
+              <a class="dlw hidden rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-50" title="Design trên nền trắng tinh #FFFFFF (PNG, không kênh alpha), 300 DPI, phóng 4×">Nền trắng</a>
               <button type="button" class="retry hidden rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700">Chạy lại</button>
             </div>
           </div>
@@ -412,7 +460,7 @@
       });
       // The original / design thumbnails and the QA badge → side-by-side comparison.
       el.querySelector(".design-col").addEventListener("click", (event) => {
-        if (event.target.closest(".retry, .dl, .pick")) return;
+        if (event.target.closest(".retry, .dl, .dlw, .pick")) return;
         if (!event.target.closest(".out-link, .src, .qa")) return;
         if (event.target.closest(".out-link") && !event.metaKey) event.preventDefault();
         if (card.job && card.job.cutout && card.job.cutout.status === "DONE") openCompare(card);
@@ -439,7 +487,9 @@
       if (cut.status === "RUNNING") return ["Đang tách nền...", "text-amber-700", false];
       if (cut.status === "FAILED") return ["Lỗi tách nền: " + (cut.error || ""), "text-red-600", true];
       const f = cut.final || {};
-      return [`✓ Design ${f.width}×${f.height}`, "text-emerald-700", false];
+      const up = job.upscale || {};
+      const prep = out.engine === "ai" ? (up.ready ? " · ⚡ 4× AI sẵn sàng" : " · ⏳ đang upscale 4×…") : "";
+      return [`✓ Xuất 4×: ${x4Size(job)}${prep}`, "text-emerald-700", false];
     }
 
     function renderCard(card) {
@@ -453,10 +503,12 @@
       const out = card.el.querySelector(".out");
       const link = card.el.querySelector(".out-link");
       const dl = card.el.querySelector(".dl");
+      const dlw = card.el.querySelector(".dlw");
       if (final) {
         if (!out.src.endsWith(final.download_url)) out.src = final.download_url;
         link.href = final.download_url;
-        dl.href = `/api/design-jobs/${card.job.jobId}/photoshop-png`; // 32-bit RGBA, 300 DPI, <tên>_design_transparent.png
+        dl.href = designUrl(card.job.jobId, "transparent");  // <tên>_design_transparent.png, RGBA, 300 DPI
+        dlw.href = designUrl(card.job.jobId, "white");       // <tên>_white_bg.png, RGB on #FFFFFF, 300 DPI
       }
       const pick = card.el.querySelector(".pick");
       pick.classList.toggle("hidden", !final);
@@ -470,6 +522,7 @@
       card.el.querySelector(".out-wait").classList.toggle("hidden", !!final);
       link.classList.toggle("pointer-events-none", !final);
       dl.classList.toggle("hidden", !final);
+      dlw.classList.toggle("hidden", !final);
       const [qaText, qaClass] = qaBadge(card.job);
       const qa = card.el.querySelector(".qa");
       qa.textContent = qaText;
@@ -538,9 +591,10 @@
         job.qa && job.qa.status === "QA_ERROR" ? "Không chấm được: " + (job.qa.error || "") : "Gemini chưa chấm ảnh này.";
       $("cmp-text").textContent = r ? r.textNote || "—" : "—";
       $("cmp-visual").textContent = r ? r.visualNote || "—" : "—";
-      $("cmp-meta").textContent = final ? `${final.width}×${final.height} px · ${final.dpi} DPI` +
+      $("cmp-meta").textContent = final ? `Tách nền ${final.width}×${final.height} px → file tải về 4×: ${x4Size(job)} · 300 DPI` +
         (r ? ` · Gemini: ${r.geminiStatus || "?"} ${r.score}/100` : "") : "";
-      $("cmp-download").href = final ? `/api/design-jobs/${job.jobId}/photoshop-png` : "#"; // RGBA, 300 DPI
+      $("cmp-download").href = final ? designUrl(job.jobId, "transparent") : "#"; // RGBA, 300 DPI
+      $("cmp-download-white").href = final ? designUrl(job.jobId, "white") : "#"; // #FFFFFF, 300 DPI
       const runs = (job.runAttempts || []).filter((a) => a.qa && a.qa.result)
         .map((a) => `lượt ${a.run || "?"}: ${a.qa.result.score} điểm`);
       const prev = job.previousAttempt && job.previousAttempt.qa && job.previousAttempt.qa.result;
@@ -931,6 +985,7 @@
     function hideResult() { $("result").classList.add("hidden"); }
 
     // Follow the last batch at once.
+    loadOutputSettings();
     restoreBatch();
   </script>
 </body>

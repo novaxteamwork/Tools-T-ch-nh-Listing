@@ -16,6 +16,7 @@ import io
 import json
 import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
@@ -23,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask as StarletteBackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -59,6 +60,7 @@ from pod_studio.services.design_jobs import (
 from pod_studio.services.chroma_cutout import pick_chroma_key, remove_chroma_background
 from pod_studio.services.design_cutout import DEFAULT_TOLERANCE, remove_flat_background
 from pod_studio.services.local_remover import LocalRemovalEngine
+from pod_studio.services.upscaler import SCALE as UPSCALE, AIUpscaler
 from pod_studio.services.post_processor import (
     PRESET_CUSTOM,
     PRESET_ORIGINAL,
@@ -302,6 +304,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.local_engine = LocalRemovalEngine(settings)
     app.state.post_processor = PostProcessor(settings)
     app.state.design_jobs = DesignJobStore(settings)
+    app.state.upscaler = AIUpscaler(settings.model_cache_dir / "realesrgan", settings.upscale_engine,
+                                    settings.upscale_threads)
+    # One background upscale at a time (≈25 s of CPU per design on an M1).
+    upscale_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="upscale")
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=CORS_ORIGIN_REGEX,
@@ -478,10 +484,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             store.finish_cutout(job_id, info)
             store.qa_enqueue(job_id)  # → Gemini QA queue
-            # Files of the earlier processing of this job are replaced.
+            # Files of the earlier processing of this job are replaced (4x exports too).
             for old in (previous.get("job_id"), (previous.get("final") or {}).get("id")):
                 if old and JOB_ID_RE.fullmatch(old):
                     (settings.output_dir / f"{old}.png").unlink(missing_ok=True)
+                    for cached in settings.output_dir.glob(f"{old}_x4*.png"):
+                        cached.unlink(missing_ok=True)
+            _prewarm(job_id)
             logger.info(
                 "design job processed | job=%s | method=%s | tolerance=%s | holes=%s | final=%sx%s",
                 job_id, info.get("method"), info.get("tolerance"), info.get("holes"),
@@ -494,6 +503,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _advance_runs(store)
         batch = store.get_batch(batch_id)
         jobs = store.batch_jobs(batch_id)
+        for job in jobs:
+            if _design_ready(job):
+                final = job["cutout"]["final"]
+                ready = _x4_path(final["id"], "transparent").is_file()
+                job["upscale"] = {"scale": UPSCALE, "width": final["width"] * UPSCALE,
+                                  "height": final["height"] * UPSCALE, "ready": ready}
+                if not ready:
+                    _prewarm(job["jobId"])  # designs cut out before this server started
         return {
             "batch": batch,
             "counts": store.counts(batch_id),
@@ -612,13 +629,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             used: set[str] = set()
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
                 for job in ready:
-                    final = job["cutout"]["final"]
-                    stem = _safe_stem(job["image"].get("filename") or f"design-{job['index'] + 1:03d}")
-                    name, n = f"{stem}.png", 2
+                    base = _safe_stem(job["image"].get("filename") or f"design-{job['index'] + 1:03d}")
+                    name, n = f"{base}.png", 2
                     while name.lower() in used:
-                        name, n = f"{stem} ({n}).png", n + 1
+                        name, n = f"{base} ({n}).png", n + 1
                     used.add(name.lower())
-                    archive.write(settings.output_dir / f"{final['id']}.png", name)
+                    path = _export_file(job, "transparent")  # 4x, RGBA, 300 DPI
+                    archive.write(path, name)
+                    _release_export(path)
 
         await run_in_threadpool(_build)
         return FileResponse(
@@ -628,21 +646,115 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             background=StarletteBackgroundTask(zip_path.unlink, missing_ok=True),
         )
 
-    # ---- Photoshop export: chosen designs as true 32-bit transparent PNGs ----
-    def _photoshop_png(job: dict) -> bytes:
-        """The finished design as PNG 32-bit RGBA with its real alpha channel,
-        full resolution, lossless, 300 DPI embedded (pHYs) for Photoshop.
-        Never a filled background: a design whose edge is still solid is cut
-        out again first."""
+    # ---- Export: every download is the design upscaled exactly 4x ----------
+    # Width x4, height x4 (aspect kept), AI Real-ESRGAN (Lanczos only if the
+    # model cannot be used), lossless PNG with 300 DPI (pHYs).
+    # bg="transparent": PNG 32-bit RGBA, alpha = 0 all around the design.
+    # bg="white": the same 4x design flattened on pure white #FFFFFF, PNG
+    # 24-bit RGB (no alpha channel: never black / checkerboard anywhere).
+    # AI results are cached next to the design (<final id>_x4.png /
+    # _x4_white.png): later downloads and ZIPs are instant.
+    x4_locks: dict[str, threading.Lock] = {}
+    x4_locks_guard = threading.Lock()
+
+    def _parse_bg(bg: str | None) -> str:
+        bg = (bg or "transparent").lower()
+        if bg not in ("transparent", "white", "both"):
+            raise AppError("invalid_bg", "bg phải là 'transparent', 'white' hoặc 'both'.", 400)
+        return bg
+
+    def _x4_path(final_id: str, bg: str) -> Path:
+        return settings.output_dir / f"{final_id}_x4{'_white' if bg == 'white' else ''}.png"
+
+    def _design_rgba(job: dict) -> Image.Image:
         with Image.open(_design_path(job)) as im:
             im.load()
             rgba = im.convert("RGBA")
         if _solid_border(rgba):
             rgba = _cut_out_again(job, rgba)
-        rgba = _bleed_hidden_colour(rgba)
+        return rgba
+
+    def _encode_png(image: Image.Image) -> bytes:
         buf = io.BytesIO()
-        rgba.save(buf, "PNG", dpi=(300, 300), compress_level=6)  # PNG is lossless at every level
+        image.save(buf, "PNG", dpi=(300, 300), compress_level=6)  # PNG is lossless at every level
         return buf.getvalue()
+
+    def _export_file(job: dict, bg: str) -> Path:
+        """Path of the 4x export of the design (made and cached on first use).
+        A Lanczos fallback is written to a temp file, never cached, so the AI
+        version replaces it as soon as the model works again."""
+        final_id = job["cutout"]["final"]["id"]
+        cached = _x4_path(final_id, bg)
+
+        def fresh(path: Path) -> bool:  # never older than the design file it was made from
+            return path.is_file() and path.stat().st_mtime >= _design_path(job).stat().st_mtime
+
+        if fresh(cached):
+            return cached
+        with x4_locks_guard:
+            lock = x4_locks.setdefault(final_id, threading.Lock())
+        with lock:  # the background prewarm and a download never upscale the same design twice
+            if fresh(cached):
+                return cached
+            transparent = _x4_path(final_id, "transparent")
+            if fresh(transparent):
+                with Image.open(transparent) as im:
+                    im.load()
+                    big, method = im.convert("RGBA"), "ai"
+            else:
+                started = time.time()
+                upscaler: AIUpscaler = app.state.upscaler
+                arr, method = upscaler.upscale_rgba(np.asarray(_design_rgba(job)))
+                big = Image.fromarray(arr, "RGBA")
+                logger.info("upscale x%d | job=%s | %s | %dx%d | %.1f s", UPSCALE, job["jobId"], method,
+                            big.width, big.height, time.time() - started)
+            if bg == "white":
+                flat = Image.new("RGBA", big.size, (255, 255, 255, 255))
+                flat.alpha_composite(big)
+                image = flat.convert("RGB")
+            else:
+                image = big
+            if method == "ai":
+                target = cached
+                if bg == "white" and not fresh(transparent):  # keep the RGBA too: one AI run per design
+                    tmp = transparent.with_suffix(".part")
+                    tmp.write_bytes(_encode_png(big))
+                    tmp.replace(transparent)
+            else:
+                target = settings.temp_dir / f"x4-{uuid.uuid4().hex[:12]}-{cached.name}"
+            tmp = target.with_suffix(".part")
+            tmp.write_bytes(_encode_png(image))
+            tmp.replace(target)
+            return target
+
+    def _release_export(path: Path) -> None:
+        if path.parent == settings.temp_dir:  # uncached Lanczos fallback
+            path.unlink(missing_ok=True)
+
+    prewarm_queued: set[str] = set()
+    prewarm_guard = threading.Lock()
+
+    def _prewarm(job_id: str) -> None:
+        """Upscale a design in the background as soon as it is cut out (once per job in the queue)."""
+        if not settings.upscale_prewarm or settings.upscale_engine != "ai":
+            return
+        with prewarm_guard:
+            if job_id in prewarm_queued:
+                return
+            prewarm_queued.add(job_id)
+
+        def _run() -> None:
+            try:
+                job = app.state.design_jobs.get(job_id)
+                if _design_ready(job):
+                    _release_export(_export_file(job, "transparent"))
+            except Exception:
+                logger.exception("upscale prewarm failed | job=%s", job_id)
+            finally:
+                with prewarm_guard:
+                    prewarm_queued.discard(job_id)
+
+        upscale_pool.submit(_run)
 
     def _solid_border(rgba: Image.Image) -> bool:
         """The outer 2 px ring is (almost) all opaque: the background was never
@@ -670,27 +782,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             src.unlink(missing_ok=True)
             out.unlink(missing_ok=True)
 
-    def _bleed_hidden_colour(rgba: Image.Image) -> Image.Image:
-        """Fully transparent pixels keep alpha 0 but take the colour of the
-        nearest visible pixel (instead of the leftover chroma magenta), so no
-        app shows a pink / black halo when it scales the design. Visible
-        pixels are not touched."""
-        import cv2
-
-        arr = np.array(rgba)
-        hidden = arr[..., 3] == 0
-        if not hidden.any() or hidden.all():
-            return rgba
-        _, labels = cv2.distanceTransformWithLabels(hidden.astype(np.uint8), cv2.DIST_L2, 5,
-                                                    labelType=cv2.DIST_LABEL_PIXEL)
-        lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
-        lut[labels[~hidden]] = arr[~hidden][:, :3]
-        arr[hidden, :3] = lut[labels[hidden]]
-        return Image.fromarray(arr, "RGBA")
-
-    def _photoshop_name(job: dict) -> str:
+    def _photoshop_name(job: dict, bg: str = "transparent") -> str:
         stem = _safe_stem(job["image"].get("filename") or f"design-{job.get('index', 0) + 1:03d}")
-        return f"{stem}_design_transparent.png"
+        return f"{stem}_white_bg.png" if bg == "white" else f"{stem}_design_transparent.png"
 
     def _photoshop_jobs(store: DesignJobStore, ids: str) -> list[dict]:
         wanted = [i for i in dict.fromkeys(x.strip() for x in ids.split(",")) if i]
@@ -704,41 +798,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise AppError("design_not_ready", "Các Design đã chọn chưa tách nền xong.", 409)
         return ready
 
+    @app.get("/api/output-settings", tags=["design-jobs"])
+    async def output_settings(request: Request):
+        """Xuất cố định 4x, 300 DPI, và tình trạng AI upscale (model, lỗi gần nhất)."""
+        return {"scale": UPSCALE, "dpi": 300, **request.app.state.upscaler.status()}
+
     @app.get("/api/design-jobs/photoshop-zip", tags=["design-jobs"])
-    async def photoshop_zip(request: Request, ids: str):
+    async def photoshop_zip(request: Request, ids: str, bg: str | None = None):
         """"Tải Design đã chọn (.ZIP)": only the chosen designs (``ids``: job ids,
-        comma separated), each ``<tên ảnh gốc>_design_transparent.png``."""
+        comma separated), each upscaled 4x, 300 DPI. ``bg``: transparent
+        (``<tên>_design_transparent.png``), white (``<tên>_white_bg.png``) or both."""
         store: DesignJobStore = request.app.state.design_jobs
+        mode = _parse_bg(bg)
         jobs = _photoshop_jobs(store, ids)
+        kinds = ["transparent", "white"] if mode == "both" else [mode]
         zip_path = settings.temp_dir / f"photoshop-{uuid.uuid4().hex[:12]}.zip"
 
         def _build() -> None:
             used: set[str] = set()
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:  # PNGs are compressed already
                 for job in sorted(jobs, key=lambda j: (j.get("batchId") or "", j.get("index", 0))):
-                    base = _photoshop_name(job)[: -len(".png")]
-                    name, n = f"{base}.png", 2
-                    while name.lower() in used:  # same photo name twice: never overwritten when unzipped
-                        name, n = f"{base} ({n}).png", n + 1
-                    used.add(name.lower())
-                    archive.writestr(name, _photoshop_png(job))
+                    for kind in kinds:
+                        base = _photoshop_name(job, kind)[: -len(".png")]
+                        name, n = f"{base}.png", 2
+                        while name.lower() in used:  # same photo name twice: never overwritten when unzipped
+                            name, n = f"{base} ({n}).png", n + 1
+                        used.add(name.lower())
+                        path = _export_file(job, kind)
+                        archive.write(path, name)
+                        _release_export(path)
 
-        await run_in_threadpool(_build)
-        return FileResponse(zip_path, media_type="application/zip", filename=f"designs-photoshop-{len(jobs)}-png.zip",
+        try:
+            await run_in_threadpool(_build)
+        except BaseException:
+            zip_path.unlink(missing_ok=True)
+            raise
+        label = {"transparent": "trong-suot", "white": "nen-trang", "both": "trong-suot-va-nen-trang"}[mode]
+        return FileResponse(zip_path, media_type="application/zip", filename=f"designs-{label}-4x-{len(jobs)}-png.zip",
                             headers=_NO_CONVERT, background=StarletteBackgroundTask(zip_path.unlink, missing_ok=True))
 
     @app.get("/api/design-jobs/{job_id}/photoshop-png", tags=["design-jobs"])
-    async def photoshop_png(request: Request, job_id: str):
-        """"Tải PNG Photoshop": one design, PNG 32-bit RGBA, 300 DPI."""
+    async def photoshop_png(request: Request, job_id: str, bg: str | None = None):
+        """"Tải PNG": one design upscaled 4x, 300 DPI. ``bg=white``: on pure
+        white (RGB, no alpha), named ``<tên>_white_bg.png``; otherwise RGBA."""
         store: DesignJobStore = request.app.state.design_jobs
+        mode = _parse_bg(bg)
+        if mode == "both":
+            raise AppError("invalid_bg", "Tải lẻ: bg là 'transparent' hoặc 'white'.", 400)
         job = store.get(job_id)
         if not _design_ready(job):
             raise AppError("design_not_ready", "Design chưa tách nền xong.", 409)
-        data = await run_in_threadpool(_photoshop_png, job)
-        name = _photoshop_name(job)
+        path = await run_in_threadpool(_export_file, job, mode)
+        name = _photoshop_name(job, mode)
         ascii_name = name.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
-        return Response(data, media_type="image/png", headers={
-            **_NO_CONVERT, "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"})
+        return FileResponse(path, media_type="image/png", headers={
+            **_NO_CONVERT, "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"},
+            background=StarletteBackgroundTask(_release_export, path))
 
     @app.post("/api/design-jobs", status_code=201, tags=["design-jobs"])
     async def create_design_job(

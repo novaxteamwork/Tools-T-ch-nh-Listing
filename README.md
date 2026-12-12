@@ -14,7 +14,9 @@ Gồm Web App (FastAPI, cổng **8100**) và **Chrome extension** điều khiể
 4. **Chọn & tải hàng loạt cho Designer:**
    - Tích từng mẫu (giữ **Shift** để chọn cả một dải), **Chọn tất cả**, **Chọn mẫu Đạt QA**, **Chọn mẫu cần chỉnh tay**, **Bỏ chọn tất cả**. Luôn hiện số mẫu đang chọn.
    - **Tải Design đã chọn (.ZIP)**, hoặc **⚡ Tải nhanh từng file** (mỗi Design một PNG riêng; Chrome sẽ hỏi cho phép tải nhiều tệp).
-   - Mỗi file là PNG 32-bit RGBA trong suốt thật, độ phân giải gốc, 300 DPI, đặt tên `<tên ảnh>_design_transparent.png`, mở được ngay trong Photoshop/Illustrator.
+   - Mỗi file là PNG 32-bit RGBA trong suốt thật, **phóng cố định 4×** bằng AI (vd `1000×1100` → `4000×4400` px), 300 DPI, đặt tên `<tên ảnh>_design_transparent.png`, mở được ngay trong Photoshop/Illustrator.
+   - **Nền trắng:** mỗi mẫu có thêm nút **Nền trắng** để tải `<tên ảnh>_white_bg.png`: cùng Design đó đặt trên nền trắng tinh `#FFFFFF` (PNG không kênh alpha, nên không bao giờ hiện nền đen hay ô caro). Ở thanh chọn, ô **Loại file** chọn tải bản trong suốt, bản nền trắng hoặc cả hai.
+   - Mỗi mẫu hiện sẵn kích thước thật của file sẽ tải (vd `✓ Xuất 4×: 4456 × 4972 px · ⚡ 4× AI sẵn sàng`).
    - Bấm vào ảnh để xem Design cạnh ảnh gốc (nền xám/caro/trắng/đen), đọc nhận xét QA, cho Gemini chấm lại hoặc tách nền lại riêng ảnh đó.
 
 ## Cài đặt & chạy nhanh trên máy mới
@@ -55,6 +57,25 @@ Mở http://127.0.0.1:8100 (tài liệu API: `/docs`).
 4. Thả ảnh vào Web App: extension tự mở tab ChatGPT để tách và tab Gemini để chấm QA.
 
 Sau khi sửa code extension, bấm ⟳ trên thẻ extension rồi tải lại trang Web App. Chi tiết: `chrome-extension/INSTALL.md`.
+
+## Xuất file: AI Upscale cố định 4×
+
+Mọi file tải về, dù tải lẻ, tải nhanh hay `.ZIP`, bản trong suốt hay nền trắng, đều được **phóng đúng 4 lần**: rộng ×4, cao ×4, giữ tỷ lệ, kèm **300 DPI** trong metadata PNG.
+
+- **AI Real-ESRGAN** (`realesr-general-x4v3`, BSD-3-Clause) chạy bằng ONNX Runtime trên CPU, giống nhau trên Windows và macOS. Không cần PyTorch.
+  - Lần đầu, server tự tải model khoảng 5 MB (kiểm tra SHA-256), đổi sang `.onnx` và lưu trong `storage/models/realesrgan/`. Những lần sau không cần mạng.
+  - Nếu không tải hoặc chạy được model, ảnh đó tự dùng Lanczos để không gián đoạn. Giao diện báo lỗi, và server thử lại AI sau 10 phút.
+- **Kênh alpha:**
+  - Màu dưới vùng trong suốt được thay bằng màu nét gần nhất trước khi đưa vào AI, nên không sinh viền xám, đen hay màu chroma quanh nét mảnh và chữ nhỏ.
+  - Kênh alpha được phóng riêng.
+  - Nền ngoài luôn giữ `alpha = 0`: mọi điểm cách Design quá 1 pixel gốc bị ép về 0, các điểm mờ có alpha < 3 bị xoá.
+- **Tốc độ:** khoảng 25 giây cho một Design 1100×1250 px trên Apple M1. Server upscale sẵn ngầm ngay khi tách nền xong và lưu cache (`<id>_x4.png`), nên bấm tải gần như có file ngay. Mẫu nào chưa xong hiện `⏳ đang upscale 4×…`.
+
+| Biến `.env` | Mặc định | Ý nghĩa |
+|---|---|---|
+| `POD_UPSCALE_ENGINE` | `ai` | `ai` = Real-ESRGAN 4×; `lanczos` = không dùng AI. |
+| `POD_UPSCALE_THREADS` | `0` | Số luồng CPU cho AI (0 = tự động). |
+| `POD_UPSCALE_PREWARM` | `true` | Upscale sẵn ngay sau khi tách nền. |
 
 ## Dữ liệu
 
