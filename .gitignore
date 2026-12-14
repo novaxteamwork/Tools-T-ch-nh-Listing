@@ -32,3 +32,19 @@ output/
 Thumbs.db
 .idea/
 .vscode/
+
+# Model / ảnh lớn ngoài storage/ (phòng khi để nhầm chỗ)
+*.pth
+*.ckpt
+
+# Khóa / chứng chỉ / thông tin đăng nhập
+*.pem
+*.key
+*.p12
+credentials*.json
+secrets*.json
+service-account*.json
+
+# Công cụ JS / cấu hình cá nhân của Claude Code
+node_modules/
+.claude/settings.local.json

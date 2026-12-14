@@ -12,6 +12,10 @@ const POD_DEFAULTS = {
   tabCount: 1,
   // Gemini QA tabs (grading finished designs) at most; 0 = no QA.
   qaTabCount: 2,
+  // Gemini QA tabs in their own small window (true) or next to the web app
+  // tab (false). A tab hidden behind the web app tab does not render Gemini's
+  // answer (it stops at '{ "score":'), the previews or the sent message.
+  qaSeparateWindow: true,
   // When the queue is empty: close every worker tab (true) or keep one (false).
   autoCloseTabs: false,
   // Sent to ChatGPT for every job. Empty = use the prompt the web app sends

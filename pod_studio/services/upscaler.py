@@ -1,7 +1,8 @@
 """AI Super-Resolution 4x for finished designs (Real-ESRGAN, ONNX Runtime, CPU).
 
-Model: ``realesr-general-x4v3`` (Real-ESRGAN, BSD-3-Clause, xinntao/Real-ESRGAN),
-a compact SRVGGNet: conv 3→64 + PReLU, 32 × (conv 64→64 + PReLU), conv 64→48,
+Model: ``realesr-animevideov3`` (Real-ESRGAN, BSD-3-Clause, xinntao/Real-ESRGAN),
+trained on drawn / flat artwork (clean continuous outlines, no photo-style
+halos), a compact SRVGGNet: conv 3→64 + PReLU, 16 × (conv 64→64 + PReLU), conv 64→48,
 PixelShuffle ×4, plus the input upscaled ×4 (nearest).
 
 No PyTorch and no ``onnx`` package are needed, on Windows or macOS:
@@ -19,9 +20,13 @@ Alpha (RGBA) is handled apart from the colours:
 - hidden pixels (alpha 0) first take the colour of the nearest visible pixel,
   so the network never sees chroma green / magenta or black under the
   transparency: no grey / black / coloured ring around strokes and small text;
-- the colours go through the network, the alpha channel through Lanczos;
-- alpha below 3/255 is cleared and everything farther than 1 source pixel
-  from the original design is forced to alpha 0 (the background stays 0).
+- the colours AND the alpha channel (as a grey image) go through the
+  network, so the contour is as sharp and continuous as the colours and
+  sits exactly on them (Lanczos fallback: Lanczos alpha with its ramp
+  narrowed around 50 %, same silhouette, crisp);
+- alpha below 3/255 is cleared and everything farther than ``ALPHA_REACH``
+  output pixels from the design (a smooth band computed at output size) is
+  forced to alpha 0: the background stays 0, no ring, no 4×4 blocks.
 """
 from __future__ import annotations
 
@@ -39,14 +44,21 @@ import numpy as np
 logger = logging.getLogger("pod_extractor.upscaler")
 
 SCALE = 4
-MODEL_NAME = "realesr-general-x4v3"
-MODEL_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
-MODEL_SHA256 = "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
+# realesr-animevideov3: the SRVGG model Real-ESRGAN trained on drawn / flat
+# artwork. On real designs it keeps outlines continuous and clean where
+# general-x4v3 (photos) added halos and speckle around strokes, and it is
+# about 2.5x faster (16 instead of 32 body convs).
+MODEL_NAME = "realesr-animevideov3"
+MODEL_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth"
+MODEL_SHA256 = "b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d"
 ONNX_VERSION = 1            # bump when the graph written below changes
 TILE = 256                  # input pixels per tile side (bounded RAM on 8 GB machines)
-TILE_PAD = 36               # > receptive field radius (34 convs 3x3): seamless tiles
+TILE_PAD = 20               # > receptive field radius (18 convs 3x3): seamless tiles
 RETRY_AFTER_SECONDS = 600   # after a failed model load, Lanczos for 10 min, then try again
-ALPHA_FLOOR = 3
+ALPHA_FLOOR = 3             # output alpha below this (of 255) is noise: 0
+ALPHA_REACH = 3             # output pixels may be visible this far (×4 px) beyond the source design
+ALPHA_SOLID = 248           # AI alpha at or above this is fully opaque (network output ≈ 0.98-0.99)
+FALLBACK_EDGE_GAIN = 2.0    # Lanczos alpha: ramp narrowed around 50 % (crisp, same silhouette)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +225,15 @@ def bleed_hidden_colour(rgba: np.ndarray) -> np.ndarray:
     return arr
 
 
+def _uniform_blocks(alpha: np.ndarray) -> np.ndarray:
+    """True where the pixel and its 8 neighbours share one alpha value: with
+    ``flat`` this marks areas that are all 0 or all 255."""
+    import cv2
+
+    kernel = np.ones((3, 3), np.uint8)
+    return cv2.dilate(alpha, kernel) == cv2.erode(alpha, kernel)
+
+
 class AIUpscaler:
     """Thread-safe, lazily loaded Real-ESRGAN ×4 (``engine="lanczos"``: never loads the model)."""
 
@@ -305,7 +326,11 @@ class AIUpscaler:
         return self._session
 
     # -- inference -------------------------------------------------------------
-    def _upscale_rgb_ai(self, session, rgb: np.ndarray) -> np.ndarray:
+    def _upscale_rgb_ai(self, session, rgb: np.ndarray, skip: np.ndarray | None = None) -> np.ndarray:
+        """Tiled ×4. A tile whose padded area is all True in ``skip`` (nothing
+        visible there, or a flat alpha) is not run: nearest ×4 is exact for a
+        flat area and invisible under alpha 0, and it saves most of the time
+        on designs with a large transparent margin."""
         h, w = rgb.shape[:2]
         x = rgb.astype(np.float32) / 255.0
         out = np.empty((h * SCALE, w * SCALE, 3), dtype=np.uint8)
@@ -315,6 +340,11 @@ class AIUpscaler:
                 t0, l0 = max(top - TILE_PAD, 0), max(left - TILE_PAD, 0)
                 b0, r0 = min(bottom + TILE_PAD, h), min(right + TILE_PAD, w)
                 tile = x[t0:b0, l0:r0]
+                if skip is not None and skip[t0:b0, l0:r0].all():
+                    core = rgb[top:bottom, left:right]
+                    out[top * SCALE:bottom * SCALE, left * SCALE:right * SCALE] = np.repeat(
+                        np.repeat(core, SCALE, axis=0), SCALE, axis=1)
+                    continue
                 inp = np.ascontiguousarray(tile.transpose(2, 0, 1)[None])
                 residual = session.run(None, {"x": inp})[0][0].transpose(1, 2, 0)
                 base = np.repeat(np.repeat(tile, SCALE, axis=0), SCALE, axis=1)
@@ -331,29 +361,51 @@ class AIUpscaler:
         return cv2.resize(channels, (w * SCALE, h * SCALE), interpolation=cv2.INTER_LANCZOS4)
 
     def upscale_rgba(self, rgba: np.ndarray) -> tuple[np.ndarray, str]:
-        """×4 of an RGBA uint8 array. Returns (array, "ai" | "lanczos")."""
+        """×4 of an RGBA uint8 array. Returns (array, "ai" | "lanczos").
+
+        Colour and alpha go through the same model: the alpha channel is
+        upscaled as a grey image, so the silhouette gets the same sharp,
+        continuous, anti-aliased contour the model draws for the colours
+        (a Lanczos alpha under AI colours was soft and wobbly: the dirty,
+        jagged rims seen in Photoshop). The transparent area is limited to a
+        smooth band around the source design, computed at output size."""
         import cv2
 
         src = bleed_hidden_colour(rgba)
-        alpha = src[..., 3]
+        alpha = np.ascontiguousarray(src[..., 3])
         method = "lanczos"
-        rgb = None
+        rgb = big_alpha = None
         session = self._ensure_session()
         if session is not None:
             try:
+                hidden = alpha == 0
+                flat = hidden | (alpha == 255)
                 with self._run_lock:
-                    rgb = self._upscale_rgb_ai(session, np.ascontiguousarray(src[..., :3]))
+                    rgb = self._upscale_rgb_ai(session, np.ascontiguousarray(src[..., :3]), skip=hidden)
+                    grey = self._upscale_rgb_ai(session, np.ascontiguousarray(np.dstack([alpha] * 3)),
+                                                skip=flat & _uniform_blocks(alpha))
+                big_alpha = np.rint(grey.astype(np.float32).mean(axis=2)).astype(np.uint8)
+                del grey
+                # The network lands a hair under 1.0 on flat opaque areas
+                # (250-254): those are opaque, not 98 % see-through.
+                big_alpha[big_alpha >= ALPHA_SOLID] = 255
                 method = "ai"
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 logger.exception("AI upscale failed for this image — Lanczos fallback")
+                rgb = big_alpha = None
         if rgb is None:
             rgb = self._lanczos(np.ascontiguousarray(src[..., :3]))
-        big_alpha = self._lanczos(np.ascontiguousarray(alpha))
+            soft = self._lanczos(alpha).astype(np.float32)
+            big_alpha = np.clip((soft - 127.5) * FALLBACK_EDGE_GAIN + 127.5, 0, 255).round().astype(np.uint8)
         big_alpha[big_alpha < ALPHA_FLOOR] = 0
-        # Never any pixel farther than 1 source pixel from the original design.
-        near = cv2.dilate((alpha > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
-        near = np.repeat(np.repeat(near, SCALE, axis=0), SCALE, axis=1).astype(bool)
+        # Nothing visible farther than ALPHA_REACH output px from the design:
+        # a smooth, round band (no 4×4 blocks), so no stray ringing / halo.
+        h, w = alpha.shape
+        present = cv2.resize((alpha > 0).astype(np.uint8) * 255, (w * SCALE, h * SCALE),
+                             interpolation=cv2.INTER_LINEAR) > 0
+        reach = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ALPHA_REACH + 1, 2 * ALPHA_REACH + 1))
+        near = cv2.dilate(present.astype(np.uint8), reach).astype(bool)
         big_alpha[~near] = 0
         out = np.dstack([rgb, big_alpha])
         return bleed_hidden_colour(out), method

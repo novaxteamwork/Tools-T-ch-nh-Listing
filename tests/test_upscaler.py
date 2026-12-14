@@ -113,3 +113,47 @@ def test_real_model_upscales_4x(tmp_path):
     buf = io.BytesIO()
     Image.fromarray(out, "RGBA").save(buf, "PNG", dpi=(300, 300))
     assert round(Image.open(io.BytesIO(buf.getvalue())).info["dpi"][0]) == 300
+
+
+def test_alpha_contour_is_upscaled_by_the_network(tmp_path):
+    # Zero network = nearest ×4 for colour AND alpha: proves alpha takes the
+    # network path (a Lanczos alpha would have values between 0 and 255).
+    net = {k: np.zeros_like(v) for k, v in _small_net().items()}
+    upscaler = AIUpscaler(tmp_path)
+    upscaler._session = ort.InferenceSession(build_srvgg_onnx(net), providers=["CPUExecutionProvider"])
+    rgba = _design()
+    out, method = upscaler.upscale_rgba(rgba)
+    assert method == "ai"
+    expected = np.repeat(np.repeat(rgba[..., 3], 4, axis=0), 4, axis=1)
+    assert (out[..., 3] == expected).all()
+
+
+def test_lanczos_fallback_alpha_is_crisp_and_keeps_the_silhouette(tmp_path):
+    upscaler = AIUpscaler(tmp_path, engine="lanczos")
+    rgba = _design()
+    out, method = upscaler.upscale_rgba(rgba)
+    assert method == "lanczos"
+    alpha = out[..., 3].astype(int)
+    semi = ((alpha > 0) & (alpha < 255)).mean()
+    lanczos = np.asarray(Image.fromarray(rgba[..., 3]).resize((360, 280), Image.LANCZOS)).astype(int)
+    assert semi < ((lanczos > 0) & (lanczos < 255)).mean()  # narrower soft ramp
+    assert ((alpha >= 128) == (lanczos >= 128)).mean() > 0.999  # same contour
+
+
+@pytest.mark.skipif(not (MODEL_DIR / f"{MODEL_NAME}.pth").is_file(), reason="Real-ESRGAN model not downloaded yet")
+def test_real_model_keeps_thin_diagonal_strokes_continuous(tmp_path):
+    import shutil
+
+    import cv2
+
+    shutil.copy(MODEL_DIR / f"{MODEL_NAME}.pth", tmp_path / f"{MODEL_NAME}.pth")
+    big = Image.new("RGBA", (640, 480), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    for i in range(5):
+        d.line([(40 + i * 110, 30), (120 + i * 110, 450)], fill=(20, 20, 20, 255), width=6)  # ~1.5 px
+    rgba = np.asarray(big.resize((160, 120), Image.LANCZOS))
+    out, method = AIUpscaler(tmp_path).upscale_rgba(rgba)
+    assert method == "ai"
+    count, _ = cv2.connectedComponents((out[..., 3] >= 128).astype(np.uint8), connectivity=8)
+    assert count - 1 == 5  # five strokes, none broken
+    assert out[0, 0, 3] == 0 and out[-1, -1, 3] == 0

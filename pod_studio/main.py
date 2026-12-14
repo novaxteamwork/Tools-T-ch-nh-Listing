@@ -48,19 +48,24 @@ from pod_studio.services.design_jobs import (
     PROVIDER,
     QA_FOLLOWUP_PROMPT,
     find_qa_fields,
-    QA_PROMPT,
+    qa_prompt,
     parse_text_verdict,
     WORKER_ID_RE,
     DesignJobStore,
     build_prompt,
     compress_for_chatgpt,
     decode_image_base64,
+    parse_analysis_reply,
     normalize_options,
 )
 from pod_studio.services.chroma_cutout import pick_chroma_key, remove_chroma_background
 from pod_studio.services.design_cutout import DEFAULT_TOLERANCE, remove_flat_background
 from pod_studio.services.local_remover import LocalRemovalEngine
 from pod_studio.services.upscaler import SCALE as UPSCALE, AIUpscaler
+from pod_studio.core.print_providers import EXPORT_DPI, catalog as print_catalog, print_spec
+from pod_studio.core.prompt_modes import catalog as prompt_mode_catalog, prompt_mode as get_prompt_mode
+from pod_studio.core import qa_policy
+from pod_studio.services.qa_checks import run_checks as run_qa_checks
 from pod_studio.services.post_processor import (
     PRESET_CUSTOM,
     PRESET_ORIGINAL,
@@ -106,6 +111,25 @@ class BatchCreateBody(BaseModel):
     options: dict | None = None
 
 
+class PrintConfigBody(BaseModel):
+    provider: str | None = None    # left out: each design keeps its own
+    area: str | None = None
+    promptMode: str | None = None  # Chế độ Prompt (core/prompt_modes.py)
+    jobIds: list[str] | None = None  # batch: only these designs (default: every design of the batch)
+
+
+class StartBody(BaseModel):
+    jobIds: list[str] | None = None  # batch: only these designs (default: every waiting design)
+
+
+class TailoredPromptBody(BaseModel):
+    jobId: str
+    workerId: str | None = None
+    tailoredPrompt: str | None = None  # already extracted by the extension (fallback when it parsed it itself)
+    spec: dict | None = None
+    reply: str | None = None           # ChatGPT's whole stage-A reply: JSON spec + tailored_prompt (parsed here)
+
+
 class ReleaseProfileBody(BaseModel):
     profileInstanceId: str
     reason: str | None = None
@@ -140,6 +164,15 @@ class SubmitResultBody(BaseModel):
     workerId: str | None = None
     image: str | None = None
     error: str | None = None
+    late: bool = False  # an image handed in after the tab stopped holding the job (rescued)
+
+
+class ActiveJobBody(BaseModel):
+    jobId: str
+    workerId: str | None = None
+    step: str | None = None
+    stepSeconds: int | None = None
+    conversationId: str | None = None   # ≥ 3.4: the ChatGPT chat (/c/<id>) of this try
 
 
 class HeartbeatBody(BaseModel):
@@ -152,6 +185,22 @@ class HeartbeatBody(BaseModel):
     tabCount: int = 0
     busyTabs: int = 0
     takeover: bool = False   # sent when the web app in this profile woke the extension up
+    # ≥ 3.3: the designs this profile's ChatGPT tabs hold and their step (None: older build).
+    activeJobs: list[ActiveJobBody] | None = None
+    # ≥ 3.5: the designs this profile's Gemini QA tabs are grading.
+    qaJobs: list[str] | None = None
+
+
+class IsolateBody(BaseModel):
+    keepBatchId: str | None = None   # None: pause everything
+    reason: str | None = None
+
+
+class RefetchStatusBody(BaseModel):
+    jobId: str
+    workerId: str | None = None
+    state: str                      # "running" | "failed"
+    error: str | None = None
 
 
 class ReleaseBody(BaseModel):
@@ -369,6 +418,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.extension_workers = {}
     app.state.qa_workers = {}
     app.state.extension_profiles = {}
+    app.state.started_ts = time.time()
     # Single-profile lock: only one Chrome profile runs the pool at a time.
     app.state.active_profile = None   # {"id", "ts"}
     profile_lock = threading.Lock()
@@ -414,7 +464,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         thin strokes; or isnet when the batch asks for "ai"), then auto-crop,
         defringe and edge smoothing, exported as a 300 DPI PNG at full size.
         """
+        waited = time.monotonic()
         with processing_slots:
+            started = time.monotonic()
             job = store.get(job_id)
             options = job.get("options") or {}
             previous = (job.get("cutout") or {}).get("previous") or {}
@@ -455,6 +507,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         width=None,
                         height=None,
                         canvas_padding=0,
+                        # Chroma cutouts know their exact background colour:
+                        # clean the rim key-aware (no invented colours, no
+                        # re-exposed key pixels). White/AI keep the old path.
+                        matte_key=info.get("chroma_key") if info.get("method") == "chroma" else None,
                     ),
                 ).to_dict()
             except Exception as exc:
@@ -464,6 +520,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 message = exc.message if isinstance(exc, AppError) else "Tách nền / hậu kỳ ảnh kết quả thất bại."
                 cutout = {"status": CUTOUT_FAILED, "error": message, "method": options.get("method")}
                 store.finish_cutout(job_id, cutout)
+                store.note_stage(job_id, f"Server: tách nền lỗi sau {time.monotonic() - started:.1f}s")
                 return cutout
             info.update(
                 status=CUTOUT_DONE,
@@ -479,10 +536,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "auto_crop": options.get("auto_crop", True),
                     "defringe": post["defringe_applied"],
                     "edge_refined": post["edge_refined"],
+                    "edgeMode": post.get("edge_mode"),
+                    "edgeCleanup": post.get("edge_cleanup"),
                 },
                 options=options,
             )
+            info["seconds"] = round(time.monotonic() - started, 1)
             store.finish_cutout(job_id, info)
+            store.note_stage(job_id, "Gemini QA: chờ chấm")
             store.qa_enqueue(job_id)  # → Gemini QA queue
             # Files of the earlier processing of this job are replaced (4x exports too).
             for old in (previous.get("job_id"), (previous.get("final") or {}).get("id")):
@@ -492,9 +553,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         cached.unlink(missing_ok=True)
             _prewarm(job_id)
             logger.info(
-                "design job processed | job=%s | method=%s | tolerance=%s | holes=%s | final=%sx%s",
+                "design job processed | job=%s | method=%s | tolerance=%s | holes=%s | final=%sx%s | "
+                "waited %.1fs + processed %.1fs",
                 job_id, info.get("method"), info.get("tolerance"), info.get("holes"),
-                info["final"]["width"], info["final"]["height"],
+                info["final"]["width"], info["final"]["height"], started - waited, info["seconds"],
             )
             return info
 
@@ -503,12 +565,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _advance_runs(store)
         batch = store.get_batch(batch_id)
         jobs = store.batch_jobs(batch_id)
+        positions = store.queue_positions()
         for job in jobs:
+            job["queuePosition"] = positions.get(job["jobId"])
+            job["queueTotal"] = len(positions)
+            # Polled every 2 s for up to 100 designs: the long prompts stay out
+            # (GET /api/design-jobs/{id} and /tailored-prompt have them).
+            job["twoStage"] = bool(job.pop("analysisPrompt", None))
+            for key in ("imagePromptTemplate", "tailoredPrompts", "prompt", "basePrompt", "history", "steps"):
+                job.pop(key, None)
+            if job.get("tailoredPrompt"):
+                tp = job["tailoredPrompt"] = dict(job["tailoredPrompt"])
+                tp["hasSpec"] = bool(tp.pop("spec", None))
             if _design_ready(job):
                 final = job["cutout"]["final"]
                 ready = _x4_path(final["id"], "transparent").is_file()
-                job["upscale"] = {"scale": UPSCALE, "width": final["width"] * UPSCALE,
-                                  "height": final["height"] * UPSCALE, "ready": ready}
+                width, height = _export_size(job)
+                job["upscale"] = {"scale": UPSCALE, "width": width, "height": height, "ready": ready,
+                                  "canvas": _canvas(job) is not None}
                 if not ready:
                     _prewarm(job["jobId"])  # designs cut out before this server started
         return {
@@ -652,8 +726,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # bg="transparent": PNG 32-bit RGBA, alpha = 0 all around the design.
     # bg="white": the same 4x design flattened on pure white #FFFFFF, PNG
     # 24-bit RGB (no alpha channel: never black / checkerboard anywhere).
-    # AI results are cached next to the design (<final id>_x4.png /
-    # _x4_white.png): later downloads and ZIPs are instant.
+    # AI results are cached next to the design (<final id>_x4v2.png /
+    # _x4v2_white.png; "v2" = anime model + AI alpha, older caches are
+    # ignored): later downloads and ZIPs are instant.
     x4_locks: dict[str, threading.Lock] = {}
     x4_locks_guard = threading.Lock()
 
@@ -663,8 +738,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise AppError("invalid_bg", "bg phải là 'transparent', 'white' hoặc 'both'.", 400)
         return bg
 
-    def _x4_path(final_id: str, bg: str) -> Path:
-        return settings.output_dir / f"{final_id}_x4{'_white' if bg == 'white' else ''}.png"
+    def _canvas(job: dict) -> tuple[int, int] | None:
+        """Export canvas of the design's nhà in + vùng in (None: a design made
+        before print providers existed, exported at plain 4x)."""
+        spec = job.get("print")
+        return (int(spec["width"]), int(spec["height"])) if spec else None
+
+    def _x4_path(final_id: str, bg: str, canvas: tuple[int, int] | None = None) -> Path:
+        size = f"_{canvas[0]}x{canvas[1]}" if canvas else ""
+        return settings.output_dir / f"{final_id}_x4v2{size}{'_white' if bg == 'white' else ''}.png"
 
     def _design_rgba(job: dict) -> Image.Image:
         with Image.open(_design_path(job)) as im:
@@ -676,38 +758,81 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _encode_png(image: Image.Image) -> bytes:
         buf = io.BytesIO()
-        image.save(buf, "PNG", dpi=(300, 300), compress_level=6)  # PNG is lossless at every level
+        image.save(buf, "PNG", dpi=(EXPORT_DPI, EXPORT_DPI), compress_level=6)  # PNG is lossless at every level
         return buf.getvalue()
 
+    def _fit_canvas(design: Image.Image, canvas: tuple[int, int]) -> Image.Image:
+        """The design fitted into the print canvas: the largest size that fits
+        (aspect ratio kept, never stretched), Lanczos on premultiplied alpha
+        (no dark fringe), centred on a transparent canvas."""
+        width, height = canvas
+        scale = min(width / design.width, height / design.height)
+        size = (max(1, round(design.width * scale)), max(1, round(design.height * scale)))
+        if size != design.size:
+            design = design.convert("RGBa").resize(size, Image.LANCZOS).convert("RGBA")
+            arr = np.asarray(design).copy()
+            arr[arr[..., 3] < 3] = 0  # Lanczos ringing outside the design: alpha 0, not faint
+            design = Image.fromarray(arr, "RGBA")
+        out = Image.new("RGBA", canvas, (0, 0, 0, 0))
+        out.paste(design, ((width - size[0]) // 2, (height - size[1]) // 2))
+        return out
+
+    def _fresh(job: dict, path: Path) -> bool:  # never older than the design file it was made from
+        return path.is_file() and path.stat().st_mtime >= _design_path(job).stat().st_mtime
+
+    def _x4_rgba(job: dict) -> tuple[Image.Image, str]:
+        """The design upscaled 4x, RGBA (AI result cached as <final id>_x4v2.png)."""
+        transparent = _x4_path(job["cutout"]["final"]["id"], "transparent")
+        if _fresh(job, transparent):
+            with Image.open(transparent) as im:
+                im.load()
+                return im.convert("RGBA"), "ai"
+        started = time.time()
+        upscaler: AIUpscaler = app.state.upscaler
+        arr, method = upscaler.upscale_rgba(np.asarray(_design_rgba(job)))
+        big = Image.fromarray(arr, "RGBA")
+        logger.info("upscale x%d | job=%s | %s | %dx%d | %.1f s", UPSCALE, job["jobId"], method,
+                    big.width, big.height, time.time() - started)
+        if method == "ai":  # one AI run per design, whatever the canvas / background asked later
+            tmp = transparent.with_suffix(".part")
+            tmp.write_bytes(_encode_png(big))
+            tmp.replace(transparent)
+        return big, method
+
+    def _export_size(job: dict) -> tuple[int, int]:
+        canvas = _canvas(job)
+        final = job["cutout"]["final"]
+        return canvas or (final["width"] * UPSCALE, final["height"] * UPSCALE)
+
+    def _measured_export_size(job: dict) -> tuple[int, int]:
+        """Size of the export file already made (cache), else the size it will have."""
+        cached = _x4_path(job["cutout"]["final"]["id"], "transparent", _canvas(job))
+        if _fresh(job, cached):
+            try:
+                with Image.open(cached) as im:
+                    return im.size
+            except OSError:
+                pass
+        return _export_size(job)
+
     def _export_file(job: dict, bg: str) -> Path:
-        """Path of the 4x export of the design (made and cached on first use).
+        """Path of the export of the design (made and cached on first use):
+        4x AI upscale, then fitted into the canvas of its nhà in + vùng in.
         A Lanczos fallback is written to a temp file, never cached, so the AI
         version replaces it as soon as the model works again."""
         final_id = job["cutout"]["final"]["id"]
-        cached = _x4_path(final_id, bg)
-
-        def fresh(path: Path) -> bool:  # never older than the design file it was made from
-            return path.is_file() and path.stat().st_mtime >= _design_path(job).stat().st_mtime
-
-        if fresh(cached):
+        canvas = _canvas(job)
+        cached = _x4_path(final_id, bg, canvas)
+        if _fresh(job, cached):
             return cached
         with x4_locks_guard:
             lock = x4_locks.setdefault(final_id, threading.Lock())
         with lock:  # the background prewarm and a download never upscale the same design twice
-            if fresh(cached):
+            if _fresh(job, cached):
                 return cached
-            transparent = _x4_path(final_id, "transparent")
-            if fresh(transparent):
-                with Image.open(transparent) as im:
-                    im.load()
-                    big, method = im.convert("RGBA"), "ai"
-            else:
-                started = time.time()
-                upscaler: AIUpscaler = app.state.upscaler
-                arr, method = upscaler.upscale_rgba(np.asarray(_design_rgba(job)))
-                big = Image.fromarray(arr, "RGBA")
-                logger.info("upscale x%d | job=%s | %s | %dx%d | %.1f s", UPSCALE, job["jobId"], method,
-                            big.width, big.height, time.time() - started)
+            big, method = _x4_rgba(job)
+            if canvas:
+                big = _fit_canvas(big, canvas)
             if bg == "white":
                 flat = Image.new("RGBA", big.size, (255, 255, 255, 255))
                 flat.alpha_composite(big)
@@ -716,15 +841,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 image = big
             if method == "ai":
                 target = cached
-                if bg == "white" and not fresh(transparent):  # keep the RGBA too: one AI run per design
-                    tmp = transparent.with_suffix(".part")
-                    tmp.write_bytes(_encode_png(big))
-                    tmp.replace(transparent)
             else:
                 target = settings.temp_dir / f"x4-{uuid.uuid4().hex[:12]}-{cached.name}"
-            tmp = target.with_suffix(".part")
-            tmp.write_bytes(_encode_png(image))
-            tmp.replace(target)
+            if target != _x4_path(final_id, "transparent") or not _fresh(job, target):
+                tmp = target.with_suffix(".part")
+                tmp.write_bytes(_encode_png(image))
+                tmp.replace(target)
             return target
 
     def _release_export(path: Path) -> None:
@@ -863,6 +985,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         index: int = Form(0, ge=0, description="Thứ tự ảnh trong lô."),
         prompt_hint: str = Form("", description="Gợi ý thêm cho prompt (tùy chọn)."),
         provider: str = Form(PROVIDER, description="Chỉ còn 'chatgpt'."),
+        print_provider: str | None = Form(None, description="Nhà in: MKP, Pressify, Burger (mặc định MKP)."),
+        print_area: str | None = Form(None, description="Vùng in: front / back (mặc định front)."),
+        prompt_mode: str | None = Form(None, description="Chế độ Prompt: prompt_1 (mặc định) / prompt_2."),
+        start: bool = Form(False, description="true: vào hàng đợi ChatGPT ngay; mặc định chờ bấm Tách design."),
     ):
         store: DesignJobStore = request.app.state.design_jobs
         if provider != PROVIDER:
@@ -877,6 +1003,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         batch = store.get_batch(batch_id) if batch_id else None
         method = (batch["options"] if batch else DEFAULT_OPTIONS).get("method")
         prompt = build_prompt(prompt_hint, settings.max_prompt_hint_chars)  # checks the hint early
+        print_config = {"provider": print_provider, "area": print_area}
+        prompt_mode_id = get_prompt_mode(prompt_mode).id  # 400 before anything is stored
+        print_spec(**print_config)  # 400 for an unknown provider / area before the upload is stored
         job_id = store.new_job_id()
         upload = store.source_path(job_id, "_upload" + Path(file.filename or "").suffix.lower())
         source = store.source_path(job_id, ".jpg")
@@ -909,6 +1038,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 batch_id=batch_id,
                 index=index,
                 chroma_key=chroma_key,
+                draft=not start,
+                print_config=print_config,
+                prompt_hint=prompt_hint,
+                prompt_mode_id=prompt_mode_id,
             )
         except Exception:
             store.discard(job_id)
@@ -918,6 +1051,85 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job_id, batch_id, index, file.filename, original_size, width, height, size, job.get("chromaKey") or "white",
         )
         return job
+
+    # ---- Nhà in + vùng in, then "Tách design" ------------------------------
+    @app.get("/api/print-providers", tags=["design-jobs"])
+    async def print_providers():
+        """Nhà in, vùng in và kích thước canvas xuất file (core/print_providers.py)."""
+        return print_catalog()
+
+    @app.get("/api/qa-policy", tags=["qa"])
+    async def get_qa_policy():
+        """Tiêu chí, trọng số và ngưỡng PASS của Gemini QA (core/qa_policy.py)."""
+        return qa_policy.describe()
+
+    @app.get("/api/prompt-modes", tags=["design-jobs"])
+    async def prompt_modes():
+        """Chế độ Prompt chọn cho từng design (core/prompt_modes.py)."""
+        return prompt_mode_catalog()
+
+    @app.post("/api/design-jobs/{job_id}/print", tags=["design-jobs"])
+    async def set_job_print(request: Request, job_id: str, body: PrintConfigBody):
+        """Nhà in + vùng in of one design."""
+        store: DesignJobStore = request.app.state.design_jobs
+        return store.set_print([job_id], body.provider, body.area, body.promptMode)[0]
+
+    @app.post("/api/batches/{batch_id}/print", tags=["design-jobs"])
+    async def set_batch_print(request: Request, batch_id: str, body: PrintConfigBody):
+        """"Áp dụng cho tất cả": the same nhà in + vùng in for every design of
+        the batch (or for ``jobIds``)."""
+        store: DesignJobStore = request.app.state.design_jobs
+        ids = _batch_job_ids(store, batch_id, body.jobIds)
+        return {"updated": len(store.set_print(ids, body.provider, body.area, body.promptMode))}
+
+    @app.post("/api/design-jobs/{job_id}/start", tags=["design-jobs"])
+    async def start_design_job(request: Request, job_id: str):
+        """"Tách design này": a waiting (DRAFT) design goes to the ChatGPT queue."""
+        store: DesignJobStore = request.app.state.design_jobs
+        store.start([job_id])
+        return store.get(job_id)
+
+    @app.post("/api/batches/{batch_id}/start", tags=["design-jobs"])
+    async def start_batch_jobs(request: Request, batch_id: str, body: StartBody | None = None):
+        """"Tách tất cả": every waiting design of the batch (or ``jobIds``)."""
+        store: DesignJobStore = request.app.state.design_jobs
+        ids = _batch_job_ids(store, batch_id, body.jobIds if body else None)
+        started = store.start(ids)
+        logger.info("batch start | batch=%s | %d design(s) queued", batch_id, len(started))
+        return {"started": len(started), "jobIds": started}
+
+    def _batch_job_ids(store: DesignJobStore, batch_id: str, wanted: list[str] | None) -> list[str]:
+        if not JOB_ID_RE.fullmatch(batch_id):
+            raise AppError("invalid_batch_id", "batchId không hợp lệ.", 400)
+        store.get_batch(batch_id)  # 404 when unknown
+        ids = [j["jobId"] for j in store.batch_jobs(batch_id)]
+        if wanted is not None:
+            allowed = set(ids)
+            ids = [i for i in dict.fromkeys(wanted) if i in allowed]
+        return ids
+
+    # ---- tailored_image_prompt (stage 1 of the ChatGPT extraction) --------
+    @app.post("/api/extension/tailored-prompt", tags=["extension"])
+    async def extension_tailored_prompt(request: Request, body: TailoredPromptBody):
+        """The extension reports the prompt ChatGPT wrote for this photo
+        before it is used to generate the design (kept for review)."""
+        store: DesignJobStore = request.app.state.design_jobs
+        spec, text = parse_analysis_reply(body.reply) if body.reply else (None, None)
+        spec, text = spec or body.spec, text or body.tailoredPrompt
+        if not text:
+            raise AppError("tailored_prompt_missing", "Không thấy tailored_prompt trong câu trả lời của ChatGPT.", 422)
+        job = store.set_tailored_prompt(body.jobId, text, body.workerId, spec=spec)
+        entry = job["tailoredPrompt"]
+        logger.info("tailored prompt | job=%s | mode=%s | run=%s | spec=%s | %d chars | %s", body.jobId, entry["mode"],
+                    entry["run"], "yes" if entry["spec"] else "no", len(entry["text"]),
+                    entry["text"][:160].replace("\n", " / "))
+        return {"ok": True, "chars": len(entry["text"]), "tailoredPrompt": entry["text"], "hasSpec": bool(entry["spec"])}
+
+    @app.get("/api/design-jobs/{job_id}/tailored-prompt", tags=["design-jobs"])
+    async def get_tailored_prompt(request: Request, job_id: str):
+        """Every tailored_image_prompt of this design (newest last), to check / fine-tune."""
+        job = request.app.state.design_jobs.get(job_id)
+        return {"jobId": job_id, "current": job.get("tailoredPrompt"), "all": job.get("tailoredPrompts") or []}
 
     @app.get("/api/design-jobs", tags=["design-jobs"])
     async def list_design_jobs(request: Request):
@@ -935,6 +1147,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not path.is_file():
             raise AppError("image_not_found", "Không tìm thấy ảnh gốc của tác vụ.", 404)
         return FileResponse(path, media_type=job["image"]["mimeType"])
+
+    @app.post("/api/design-jobs/{job_id}/requeue", tags=["design-jobs"])
+    async def requeue_design_job(request: Request, job_id: str):
+        """"Giao lại": a design stuck at a ChatGPT step goes back to the queue."""
+        return request.app.state.design_jobs.requeue_manual(job_id)
 
     @app.post("/api/design-jobs/{job_id}/retry", tags=["design-jobs"])
     async def retry_design_job(request: Request, job_id: str, background: BackgroundTasks):
@@ -1026,6 +1243,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version = _extension_version(request, body.version)
         store: DesignJobStore = request.app.state.design_jobs
         store.recover_stale()
+        if body.activeJobs is not None:
+            store.track_active(body.profileId, [a.model_dump() for a in body.activeJobs])
         pid = body.profileInstanceId or body.profileId
         holder = None
         if body.takeover and body.running:
@@ -1043,10 +1262,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "at": _now_iso(),
             "ts": time.time(),
         }
+        _recover_dead_profiles(store)
         counts = store.counts()
         store.recover_stale_qa()
         qa_counts = store.qa_counts()
+        # "📥 Lấy lại ảnh" requests, for the profile that runs the pool.
+        refetch = store.pending_refetches() if body.running and not holder else []
+        # Tabs still working on a design / QA pair that was paused (a new batch
+        # was created): the extension closes them so they take the new work.
+        held = [a.jobId for a in body.activeJobs or []]
+        stop = store.paused_jobs(held) + store.paused_qa(body.qaJobs or [])
         return {
+            "refetch": refetch,
+            "stop": stop,
             "qaPending": qa_counts["QA_PENDING"],
             "qaProcessing": qa_counts["QA_PROCESSING"],
             "ok": True,
@@ -1056,6 +1284,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "pending": counts.get("PENDING", 0),
             "processing": counts.get("PROCESSING", 0),
         }
+
+    def _recover_dead_profiles(store: DesignJobStore) -> list[str]:
+        last_seen = {pid: info["ts"] for pid, info in app.state.extension_profiles.items()}
+        return store.recover_dead_profiles(last_seen, app.state.started_ts, settings.design_dead_profile_seconds)
+
+    @app.post("/api/queue/isolate", tags=["design-jobs"])
+    async def isolate_queue(request: Request, body: IsolateBody):
+        """New batch → it runs alone: designs of every other batch still
+        waiting or running are paused (DRAFT), their QA pairs set aside, and
+        tabs still on them are told to stop (heartbeat ``stop``)."""
+        store: DesignJobStore = request.app.state.design_jobs
+        if body.keepBatchId:
+            store.get_batch(body.keepBatchId)  # 404 for an unknown batch
+        result = store.pause_other_batches(body.keepBatchId, body.reason or "Đã tạo lô mới")
+        for item in result["stop"]:
+            app.state.extension_workers.pop(item["workerId"], None)
+        return {"paused": len(result["paused"]), "qaPaused": len(result["qaPaused"]),
+                "stoppedTabs": len(result["stop"]), "keepBatchId": body.keepBatchId}
+
+    @app.post("/api/design-jobs/{job_id}/refetch", tags=["design-jobs"])
+    async def refetch_design_job(request: Request, job_id: str):
+        """"📥 Lấy lại ảnh": the extension reads the finished image straight
+        from the ChatGPT chat(s) this design ran in (no new generation)."""
+        return request.app.state.design_jobs.request_refetch(job_id)
+
+    @app.post("/api/extension/refetch-status", tags=["extension"])
+    async def extension_refetch_status(request: Request, body: RefetchStatusBody):
+        store: DesignJobStore = request.app.state.design_jobs
+        if body.state == "running":
+            store.refetch_started(body.jobId, body.workerId)
+        elif body.state == "failed":
+            store.refetch_failed(body.jobId, body.error or "Không lấy lại được ảnh")
+        else:
+            raise AppError("invalid_state", "state phải là running hoặc failed.", 400)
+        return {"ok": True}
 
     @app.post("/api/extension/release-profile", tags=["extension"])
     async def extension_release_profile(request: Request, body: ReleaseProfileBody):
@@ -1076,6 +1339,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         whether an old extension build (< 2.0) is still polling somewhere."""
         store: DesignJobStore = request.app.state.design_jobs
         store.recover_stale()
+        _recover_dead_profiles(store)
         legacy = app.state.extension_legacy_seen
         if legacy and (datetime.now(timezone.utc) - datetime.fromisoformat(legacy["at"].replace("Z", "+00:00"))).total_seconds() > 30:
             legacy = None
@@ -1110,9 +1374,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             data = decode_image_base64(body.image, settings.max_upload_bytes)
             png = await run_in_threadpool(_normalize_result_png, data, settings)
             job = store.complete(body.jobId, png, body.workerId)
+            store.note_stage(body.jobId, f"Server: đã lưu ảnh ChatGPT ({len(png) // 1024} KB) → tách nền + làm sạch viền")
             background.add_task(run_in_threadpool, _process_design, store, body.jobId)
             logger.info(
-                "design job completed | job=%s | worker=%s | bytes=%d", body.jobId, body.workerId, len(png)
+                "design job completed | job=%s | worker=%s | bytes=%d%s", body.jobId, body.workerId, len(png),
+                " | late (ảnh nộp muộn, đã cứu)" if body.late else "",
             )
         elif body.error:
             job = store.fail(body.jobId, body.error, body.workerId)
@@ -1181,15 +1447,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             mockup = store.image_path(job).read_bytes()
             design = await run_in_threadpool(_design_on_gray, final_path)
+            # What a picture model cannot measure: export size, key tint, soft edges, specks...
+            checks = await run_in_threadpool(
+                run_qa_checks, final_path, job.get("print"), _measured_export_size(job),
+                (job.get("cutout") or {}).get("chroma_key") or job.get("chromaKey"))
+            store.attach_qa_checks(job["jobId"], checks)
         except OSError:
             store.fail_qa(job["jobId"], workerId, "Không đọc được ảnh để chấm QA (file đã bị xoá?)")
             return {"job": None, "qaPending": store.qa_counts()["QA_PENDING"]}
-        logger.info("qa job claimed | job=%s | worker=%s | attempt=%d", job["jobId"], workerId, job["qa"]["attempts"])
+        failed = [c["id"] for c in checks["checks"] if not c["ok"]]
+        logger.info("qa job claimed | job=%s | worker=%s | attempt=%d | checks %s", job["jobId"], workerId,
+                    job["qa"]["attempts"], ("failed: " + ",".join(failed)) if failed else "ok")
         return {
             "job": {
                 "jobId": job["jobId"],
                 "fileName": job["image"].get("filename"),
-                "prompt": QA_PROMPT,
+                "prompt": qa_prompt(job, checks),
                 "followupPrompt": QA_FOLLOWUP_PROMPT,
                 "mockupBase64": base64.b64encode(mockup).decode("ascii"),
                 "mockupMime": job["image"].get("mimeType") or "image/jpeg",

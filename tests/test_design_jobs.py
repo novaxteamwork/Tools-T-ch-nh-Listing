@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+from datetime import datetime, timedelta, timezone
 import threading
 import zipfile
 
@@ -49,6 +51,8 @@ def empty_queue(client):
 
 
 def _upload(client, data: bytes, name="mau.png", **form):
+    """Upload straight into the ChatGPT queue (``start=false``: waits as DRAFT)."""
+    form.setdefault("start", "true")
     return client.post("/api/design-jobs", files={"file": (name, data, "image/png")}, data=form)
 
 
@@ -256,7 +260,7 @@ def test_tab_error_requeues_twice_then_fails_and_retry_button(client):
     assert client.post(f"/api/design-jobs/{job_id}/retry").status_code == 409  # not FAILED
 
 
-def test_stuck_job_is_recovered_after_3_minutes(client):
+def test_stuck_job_is_recovered_after_the_timeout(client):
     job = _claimed_job(client, "alive-9")
     job_id = job["jobId"]
     for n in (1, 2):
@@ -264,10 +268,10 @@ def test_stuck_job_is_recovered_after_3_minutes(client):
         again = client.get(next_job_url(f"alive-{n}")).json()["job"]
         assert again["jobId"] == job_id  # handed to another tab
         rec = client.get(f"/api/design-jobs/{job_id}").json()
-        assert rec["retries"] == n and "3 phút" in rec["lastError"]
+        assert rec["retries"] == n and "5.5 phút" in rec["lastError"]  # 2 ChatGPT messages per design
     _age(client, job_id)
     failed = client.get(f"/api/design-jobs/{job_id}").json()
-    assert failed["status"] == "FAILED" and "3 phút" in failed["error"]
+    assert failed["status"] == "FAILED" and "5.5 phút" in failed["error"]
 
     # A late but valid image (e.g. 📤) still completes it; a second one is refused.
     late = client.post("/api/extension/submit-result", json={"jobId": job_id, "image": _b64(_design())})
@@ -353,7 +357,7 @@ def test_batch_dashboard_and_zip_keep_original_names(client):
     assert archive.namelist() == ["IMG_0001.png", "áo đỏ.png", "IMG_0001 (2).png"]
     for job, name in zip(summary["jobs"], archive.namelist()):
         png = Image.open(io.BytesIO(archive.read(name)))
-        assert png.mode == "RGBA" and png.size == (job["cutout"]["final"]["width"] * 4, job["cutout"]["final"]["height"] * 4)
+        assert png.mode == "RGBA" and png.size == (job["print"]["width"], job["print"]["height"]) == (4500, 5100)
         expected = colors[names.index(job["image"]["filename"])]
         assert png.getpixel((png.width // 2, png.height // 2))[:3] == expected  # each file is its own design
 
@@ -602,7 +606,7 @@ def test_finished_design_waits_for_qa_with_mockup_and_design_on_grey(client, emp
     job = reply["job"]
     assert job["jobId"] == ids[0] and reply["qaPending"] == 0
     # One paragraph (no line break to lose), the JSON with "score" first, the task after it.
-    assert job["prompt"].startswith("SYSTEM OVERRIDE: You are a strict JSON-only grading API.") and "\n" not in job["prompt"]
+    assert job["prompt"].startswith("SYSTEM OVERRIDE: You are a strict JSON-only print quality-control API.") and "\n" not in job["prompt"]
     assert job["prompt"].index('"score"') < job["prompt"].index("TASK:") and '"summaryVi"' in job["prompt"]
     assert "\n" not in job["followupPrompt"] and '"score"' in job["followupPrompt"]
     assert job["prompt"].rstrip().endswith('after "}".') and job["followupPrompt"].startswith("SYSTEM OVERRIDE")
@@ -649,7 +653,13 @@ def test_qa_result_from_gemini_text_and_passed_only_zip(client, empty_qa_queue):
     # Runs are always on: the 80 (not > 90) is sent back to ChatGPT for run 2/3, the PASS stays.
     assert summary["qaCounts"]["PASS"] == 1 and summary["batch"]["run"] == 2
     redo = next(j for j in summary["jobs"] if j["jobId"] == second["jobId"])
-    assert redo["status"] == "PENDING" and redo["run"] == 2 and "Lệch chữ" in redo["prompt"]  # Gemini's notes go along
+    assert redo["status"] == "PENDING" and redo["run"] == 2
+    full = client.get(f"/api/design-jobs/{second['jobId']}").json()
+    assert "Lệch chữ" in full["prompt"]  # Gemini's notes go along
+    assert client.post(f"/api/design-jobs/{second['jobId']}/print", json={"promptMode": "prompt_2"}).status_code == 200
+    claimed = client.get(next_job_url("prof1-7")).json()["job"]
+    assert claimed["jobId"] == second["jobId"]
+    assert "Lệch chữ" in claimed["analysisPrompt"] and "Lệch chữ" in claimed["imagePromptTemplate"]  # both stages
     qa = next(j for j in summary["jobs"] if j["jobId"] == first["jobId"])["qa"]
     assert qa["status"] == "QA_DONE" and qa["result"]["score"] == 96 and qa["result"]["summaryVi"] == "Đạt."
     archive = zipfile.ZipFile(io.BytesIO(client.get(f"/api/batches/{batch_id}/zip?only=passed").content))
@@ -1018,9 +1028,8 @@ def test_photoshop_png_and_selected_zip(client, empty_qa_queue):
     assert res.status_code == 200 and res.headers["content-type"] == "image/png"
     assert f'{stem}_design_transparent.png' in res.headers["content-disposition"]
     png = Image.open(io.BytesIO(res.content))
-    final = Image.open(io.BytesIO(client.get(first["cutout"]["final"]["download_url"]).content))
     assert png.format == "PNG" and png.mode == "RGBA"
-    assert png.size == (final.width * 4, final.height * 4)  # always exactly 4x
+    assert png.size == (4500, 5100)  # canvas of the default nhà in (MKP, Front)
     assert round(png.info["dpi"][0]) == 300 and round(png.info["dpi"][1]) == 300
     alpha = np.asarray(png.getchannel("A"))
     assert alpha.min() == 0 and alpha.max() == 255  # a real alpha channel, not a white / checker background
@@ -1060,41 +1069,60 @@ def test_photoshop_export_never_has_a_filled_background(client, empty_qa_queue, 
         png = Image.open(io.BytesIO(res.content))
         assert png.mode == "RGBA" and round(png.info["dpi"][0]) == 300
         alpha = np.asarray(png.getchannel("A"))
-        assert png.size == (1200, 1200)
-        assert alpha[0, 0] == 0 and alpha[600, 600] == 255  # black background → alpha 0, artwork kept
+        assert png.size == (4500, 5100)
+        assert alpha[0, 0] == 0 and alpha[2550, 2250] == 255  # black background → alpha 0, artwork kept
         # Hidden colour of transparent pixels = nearest artwork colour, never the chroma magenta.
         keyed = Image.new("RGBA", (200, 200), (255, 0, 255, 0))
         ImageDraw.Draw(keyed).rectangle([60, 60, 140, 140], fill=(10, 10, 10, 255))
         keyed.save(path)
         arr = np.asarray(Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content)))
-        assert arr[0, 0, 3] == 0 and tuple(arr[0, 0, :3]) == (10, 10, 10) and tuple(arr[400, 400]) == (10, 10, 10, 255)
+        magenta = (arr[..., 0] > 200) & (arr[..., 2] > 200) & (arr[..., 1] < 80)
+        assert arr[0, 0, 3] == 0 and not magenta.any() and tuple(arr[2550, 2250]) == (10, 10, 10, 255)
     finally:
         path.write_bytes(keep)
 
 
 # ---- Xuất cố định 4x (AI Real-ESRGAN / Lanczos dự phòng) + file nền trắng ----------
-def test_every_download_is_4x_with_clean_alpha_and_300_dpi(client, empty_qa_queue):
+def test_download_fits_the_print_canvas_with_clean_alpha_and_300_dpi(client, empty_qa_queue):
     batch_id, ids = _finished_batch(client, [(200, 0, 0)])
+    client.post(f"/api/design-jobs/{ids[0]}/print", json={"provider": "Burger", "area": "back"})
     job = next(j for j in client.get(f"/api/batches/{batch_id}").json()["jobs"] if j["jobId"] == ids[0])
     final = Image.open(io.BytesIO(client.get(job["cutout"]["final"]["download_url"]).content)).convert("RGBA")
-    assert job["upscale"]["scale"] == 4  # the page shows the real size before downloading
-    assert (job["upscale"]["width"], job["upscale"]["height"]) == (final.width * 4, final.height * 4)
+    assert job["print"] == {"provider": "Burger", "area": "back", "width": 4200, "height": 4800}
+    assert (job["upscale"]["width"], job["upscale"]["height"]) == (4200, 4800)  # shown before downloading
 
     png = Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content))
-    assert png.size == (final.width * 4, final.height * 4) and png.mode == "RGBA"
+    assert png.size == (4200, 4800) and png.mode == "RGBA"
     assert round(png.info["dpi"][0]) == 300 and round(png.info["dpi"][1]) == 300
-    alpha, src_alpha = np.asarray(png.getchannel("A")), np.asarray(final.getchannel("A"))
+    alpha = np.asarray(png.getchannel("A"))
     assert not ((alpha > 0) & (alpha < 3)).any()  # no faint ghost pixels from resampling
-    # Background stays alpha 0: nothing farther than 1 source pixel from the design.
-    far = cv2.dilate((src_alpha > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
-    assert (alpha[np.repeat(np.repeat(far, 4, 0), 4, 1)] == 0).all()
+    # Fitted, never stretched: the design's box keeps its aspect ratio and is centred.
+    ys, xs = np.nonzero(alpha > 127)
+    box_w, box_h = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+    src = np.asarray(final.getchannel("A")) > 127
+    sy, sx = np.nonzero(src)
+    src_w, src_h = sx.max() - sx.min() + 1, sy.max() - sy.min() + 1
+    assert abs(box_w / box_h - src_w / src_h) < 0.02
+    assert abs((xs.min() + xs.max()) / 2 - 2100) < 30 and abs((ys.min() + ys.max()) / 2 - 2400) < 30
+    scale = min(4200 / final.width, 4800 / final.height)
+    assert abs(box_w - src_w * scale) < 12  # as large as the canvas allows
     # Opaque artwork keeps its colour.
-    sy, sx = np.nonzero(src_alpha == 255)
-    y, x = sy[len(sy) // 2], sx[len(sx) // 2]
-    got = np.asarray(png)[y * 4 + 2, x * 4 + 2]
-    assert got[3] == 255 and np.abs(got[:3].astype(int) - np.asarray(final)[y, x, :3].astype(int)).max() <= 4
+    centre = np.asarray(png)[(ys.min() + ys.max()) // 2, (xs.min() + xs.max()) // 2]
+    assert centre[3] == 255 and np.abs(centre[:3].astype(int) - [200, 0, 0]).max() <= 6
     info = client.get("/api/output-settings").json()
     assert info["scale"] == 4 and info["dpi"] == 300 and info["engine"] == "lanczos"
+
+
+def test_design_without_print_provider_is_still_exported_at_4x(client, empty_qa_queue):
+    _batch_id, ids = _finished_batch(client, [(200, 0, 0)])
+    client.app.state.design_jobs._jobs[ids[0]]["print"] = None  # made before print providers existed
+    job = client.get(f"/api/design-jobs/{ids[0]}").json()
+    final = Image.open(io.BytesIO(client.get(job["cutout"]["final"]["download_url"]).content)).convert("RGBA")
+    png = Image.open(io.BytesIO(client.get(f"/api/design-jobs/{ids[0]}/photoshop-png").content))
+    assert png.size == (final.width * 4, final.height * 4) and png.mode == "RGBA"
+    alpha, src_alpha = np.asarray(png.getchannel("A")), np.asarray(final.getchannel("A"))
+    far = cv2.dilate((src_alpha > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
+    assert (alpha[np.repeat(np.repeat(far, 4, 0), 4, 1)] == 0).all()
 
 
 def test_white_background_png_and_zip(client, empty_qa_queue):
@@ -1120,3 +1148,462 @@ def test_white_background_png_and_zip(client, empty_qa_queue):
         assert im.mode == ("RGB" if n.endswith("_white_bg.png") else "RGBA") and round(im.info["dpi"][0]) == 300
         assert im.width % 4 == 0 and im.height % 4 == 0
     assert client.get(f"/api/design-jobs/{ids[0]}/photoshop-png?bg=both").status_code == 400
+
+
+# ---- Chọn nhà in + vùng in, rồi mới bấm Tách design -------------------------
+def test_print_provider_catalog_matches_the_required_sizes(client):
+    data = client.get("/api/print-providers").json()
+    sizes = {(p["id"], a["id"]): (a["width"], a["height"]) for p in data["providers"] for a in p["areas"]}
+    assert sizes == {
+        ("MKP", "front"): (4500, 5100), ("MKP", "back"): (4500, 5100),
+        ("Pressify", "front"): (4500, 5100), ("Pressify", "back"): (4500, 5100),
+        ("Burger", "front"): (4200, 4800), ("Burger", "back"): (4200, 4800),
+    }
+    assert data["defaultProvider"] == "MKP" and data["defaultArea"] == "front" and data["dpi"] == 300
+
+
+def test_upload_waits_for_print_config_and_the_start_button(client, empty_queue):
+    batch = client.post("/api/batches", json={"total": 2}).json()
+    png = encode_png(Image.new("RGB", (64, 64), "red"))
+    a = _upload(client, png, "a.png", batch_id=batch["batchId"], index="0", start="false").json()
+    b = _upload(client, png, "b.png", batch_id=batch["batchId"], index="1", start="false").json()
+    assert a["status"] == b["status"] == "DRAFT"
+    assert a["print"] == {"provider": "MKP", "area": "front", "width": 4500, "height": 5100}
+    # Nothing is extracted on upload: the extension gets no job.
+    assert client.get(NEXT_JOB).json()["job"] is None
+    summary = client.get(f"/api/batches/{batch['batchId']}").json()
+    assert summary["counts"]["DRAFT"] == 2 and summary["counts"]["PENDING"] == 0
+
+    # "Áp dụng cho tất cả", then one design changed on its own.
+    res = client.post(f"/api/batches/{batch['batchId']}/print", json={"provider": "Pressify", "area": "back"})
+    assert res.json() == {"updated": 2}
+    b = client.post(f"/api/design-jobs/{b['jobId']}/print", json={"provider": "Burger", "area": "front"}).json()
+    assert b["print"] == {"provider": "Burger", "area": "front", "width": 4200, "height": 4800}
+    assert client.get(f"/api/design-jobs/{a['jobId']}").json()["print"]["provider"] == "Pressify"
+    bad = client.post(f"/api/design-jobs/{a['jobId']}/print", json={"provider": "Printful", "area": "front"})
+    assert bad.status_code == 400
+    bad = client.post(f"/api/design-jobs/{a['jobId']}/print", json={"provider": "MKP", "area": "sleeve"})
+    assert bad.status_code == 400
+
+    # "Tách design này": only that one is queued.
+    started = client.post(f"/api/design-jobs/{a['jobId']}/start").json()
+    assert started["status"] == "PENDING"
+    job = client.get(NEXT_JOB).json()["job"]
+    assert job["jobId"] == a["jobId"] and client.get(NEXT_JOB).json()["job"] is None
+    # "Tách tất cả": the remaining draft only; pressing again queues nothing twice.
+    assert client.post(f"/api/batches/{batch['batchId']}/start").json()["started"] == 1
+    assert client.post(f"/api/batches/{batch['batchId']}/start").json()["started"] == 0
+    assert client.post(f"/api/design-jobs/{a['jobId']}/start").json()["status"] == "PROCESSING"
+    assert client.get(NEXT_JOB).json()["job"]["jobId"] == b["jobId"]
+
+
+def test_upload_rejects_an_unknown_print_provider(client):
+    res = _upload(client, encode_png(Image.new("RGB", (64, 64), "red")), print_provider="Nope")
+    assert res.status_code == 400 and res.json()["error"]["code"] == "invalid_print_provider"
+
+
+def test_runs_ignore_designs_not_started_yet(client, empty_queue):
+    store = client.app.state.design_jobs
+    batch = client.post("/api/batches", json={"total": 2}).json()
+    png = encode_png(Image.new("RGB", (64, 64), "red"))
+    _upload(client, png, "a.png", batch_id=batch["batchId"], index="0", start="false")
+    _upload(client, png, "b.png", batch_id=batch["batchId"], index="1", start="false")
+    jobs = store.batch_jobs(batch["batchId"])
+    assert store._run_over(store.get_batch(batch["batchId"]), jobs) is False  # nothing started: no run yet
+
+
+# ---- Chế độ Prompt: Prompt 1 (luồng cũ, 1 tin nhắn) / Prompt 2 (2 chặng, JSON đặc tả) ----
+_SPEC_REPLY = """json
+Copy code
+{
+  "layout": {"aspect_ratio": "4:5", "blocks": [{"name": "title", "kind": "text", "top_pct": 5}]},
+  "text_lines": [{"text": "HOUSES & HUMANS", "case": "upper"}],
+  "negative_spaces": [{"where": "inside the O and the U", "note": "shirt shows through"}],
+  "must_not": ["do not add an outline to the letters"],
+  "tailored_prompt": "Redraw the print: line 1 \\"HOUSES & HUMANS\\" ... on a flat #FF00FF background.",
+}
+"""
+
+
+def test_prompt_mode_catalog_is_extensible_config():
+    from pod_studio.core.prompt_modes import PROMPT_MODES, catalog, prompt_mode
+
+    data = catalog()
+    assert data["defaultMode"] == "prompt_1" and [m["id"] for m in data["modes"]] == ["prompt_1", "prompt_2"]
+    assert PROMPT_MODES["prompt_1"].stages == 1 and PROMPT_MODES["prompt_2"].stages == 2
+    assert PROMPT_MODES["prompt_2"].chroma_key == "#FF00FF"
+    assert prompt_mode(None).id == prompt_mode("").id == "prompt_1"  # designs made before modes existed
+
+
+def test_prompt_1_keeps_the_single_message_flow(client, empty_queue):
+    created = _upload(client, encode_png(Image.new("RGB", (64, 64), "red"))).json()
+    assert created["promptMode"] == "prompt_1"
+    job = client.get(next_job_url("prof1-1")).json()["job"]
+    assert job["jobId"] == created["jobId"] and job["prompt"] == created["prompt"]
+    assert not {"analysisPrompt", "imagePromptTemplate", "tailoredPlaceholder"} & set(job)  # extension: 1 message
+
+
+def test_prompt_2_job_carries_both_stage_prompts_for_its_print_area(client, empty_queue):
+    from pod_studio.services.design_jobs import TAILORED_PLACEHOLDER
+
+    created = _upload(client, encode_png(Image.new("RGB", (64, 64), "red")), print_provider="Burger",
+                      print_area="back", prompt_mode="prompt_2", prompt_hint="giữ nguyên ngôi sao").json()
+    job = client.get(next_job_url("prof1-1")).json()["job"]
+    assert job["jobId"] == created["jobId"] and job["promptMode"] == "prompt_2"
+    analysis, image = job["analysisPrompt"], job["imagePromptTemplate"]
+    for key in ('"layout"', '"text_lines"', '"symbols"', '"graphics"', '"palette"', '"surface"',
+                '"negative_spaces"', '"must_not"', '"tailored_prompt"'):
+        assert key in analysis
+    assert "text only" in analysis and "top to bottom and from left to right" in analysis
+    assert "about 5% on every side" in analysis and "solid #FF00FF background that also fills every negative space" in analysis
+    assert "back of the garment" in analysis and "4200x4800" in analysis and "giữ nguyên ngôi sao" in analysis
+    assert image.count(TAILORED_PLACEHOLDER) == 1 and job["tailoredPlaceholder"] == TAILORED_PLACEHOLDER
+    assert "#FF00FF" in image and "MANDATORY BACKGROUND RULE" in image  # standing rules + magenta, always
+    assert job["prompt"] and TAILORED_PLACEHOLDER not in job["prompt"]  # popup custom prompt / old extension
+
+
+def test_prompt_mode_is_chosen_per_design_and_for_the_whole_batch(client, empty_queue):
+    batch = client.post("/api/batches", json={"total": 2}).json()
+    ids = [_upload(client, encode_png(Image.new("RGB", (64, 64), c)), batch_id=batch["batchId"], start="false").json()["jobId"]
+           for c in ("red", "blue")]
+    res = client.post(f"/api/batches/{batch['batchId']}/print", json={"promptMode": "prompt_2"})
+    assert res.json() == {"updated": 2}
+    one = client.post(f"/api/design-jobs/{ids[0]}/print", json={"provider": "Burger", "area": "back"}).json()
+    assert one["promptMode"] == "prompt_2" and one["print"]["width"] == 4200  # a value left out is kept
+    back = client.post(f"/api/design-jobs/{ids[1]}/print", json={"promptMode": "prompt_1"}).json()
+    assert back["promptMode"] == "prompt_1" and back["print"]["provider"] == "MKP"
+    assert client.post(f"/api/design-jobs/{ids[1]}/print", json={"promptMode": "prompt_9"}).status_code == 400
+    assert client.get(next_job_url("prof1-1")).json()["job"] is None  # still DRAFT: nothing runs before Tách
+    client.post(f"/api/batches/{batch['batchId']}/start", json={})
+    first = client.get(next_job_url("prof1-1")).json()["job"]
+    second = client.get(next_job_url("prof1-2")).json()["job"]
+    assert first["jobId"] == ids[0] and "analysisPrompt" in first and "4200x4800" in first["analysisPrompt"]
+    assert second["jobId"] == ids[1] and "analysisPrompt" not in second
+    assert client.get("/api/prompt-modes").json()["defaultMode"] == "prompt_1"
+
+
+def test_upload_rejects_an_unknown_prompt_mode(client, empty_queue):
+    res = _upload(client, encode_png(Image.new("RGB", (64, 64), "red")), prompt_mode="prompt_x")
+    assert res.status_code == 400 and res.json()["error"]["code"] == "invalid_prompt_mode"
+
+
+def test_parse_analysis_reply():
+    from pod_studio.services.design_jobs import parse_analysis_reply
+
+    spec, tailored = parse_analysis_reply(_SPEC_REPLY)  # code-box label + trailing comma
+    assert tailored.startswith("Redraw the print") and "tailored_prompt" not in spec
+    assert spec["negative_spaces"][0]["where"] == "inside the O and the U"
+    old = "<<<TAILORED_IMAGE_PROMPT\n1. LAYOUT: 4:5\nTAILORED_IMAGE_PROMPT>>>"
+    assert parse_analysis_reply(old) == (None, "1. LAYOUT: 4:5")
+    assert parse_analysis_reply("Sorry, I can't.") == (None, None)
+
+
+def test_analysis_spec_and_tailored_prompt_are_stored_per_attempt(client, empty_queue):
+    created = _upload(client, encode_png(Image.new("RGB", (64, 64), "red")), prompt_mode="prompt_2").json()
+    job = client.get(next_job_url("prof1-1")).json()["job"]
+    assert job["jobId"] == created["jobId"]
+    res = client.post("/api/extension/tailored-prompt", json={"jobId": job["jobId"], "workerId": "prof1-1",
+                                                              "reply": _SPEC_REPLY})
+    assert res.status_code == 200 and res.json()["tailoredPrompt"].startswith("Redraw") and res.json()["hasSpec"]
+    data = client.get(f"/api/design-jobs/{job['jobId']}/tailored-prompt").json()
+    assert data["current"]["mode"] == "prompt_2" and data["current"]["spec"]["layout"]["aspect_ratio"] == "4:5"
+    folder = client.app.state.settings.jobs_dir / job["jobId"]
+    assert "HOUSES" in next(folder.glob("tailored_prompt_run1_*.txt")).read_text(encoding="utf-8")
+    assert json.loads(next(folder.glob("analysis_spec_run1_*.json")).read_text(encoding="utf-8"))["must_not"]
+    bad = client.post("/api/extension/tailored-prompt", json={"jobId": job["jobId"], "reply": "no prompt"})
+    assert bad.status_code == 422
+
+
+def test_batch_dashboard_stays_light(client, empty_queue):
+    batch = client.post("/api/batches", json={"total": 1}).json()
+    _upload(client, encode_png(Image.new("RGB", (64, 64), "red")), batch_id=batch["batchId"], prompt_mode="prompt_2")
+    job_id = client.get(next_job_url("prof1-1")).json()["job"]["jobId"]
+    client.post("/api/extension/tailored-prompt", json={"jobId": job_id, "reply": _SPEC_REPLY})
+    job = client.get(f"/api/batches/{batch['batchId']}").json()["jobs"][0]
+    assert job["twoStage"] is True and job["tailoredPrompt"]["hasSpec"] is True and "spec" not in job["tailoredPrompt"]
+    assert not {"analysisPrompt", "imagePromptTemplate", "prompt", "history"} & set(job)
+
+
+# ---- Design kẹt "Đang tách… 273s": bước thật, tự giao lại, giao lại tay, nhận ảnh muộn ----
+def _hb(client, active, profile="prof1"):
+    return client.post("/api/extension/heartbeat", json={
+        "profileId": profile, "version": "3.3.0", "running": True, "tabCount": 1, "busyTabs": len(active),
+        "activeJobs": active})
+
+
+def _recent(store, job_id, key, seconds):
+    store._jobs[job_id][key] = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+def test_heartbeat_steps_are_timed_and_shown(client, empty_queue):
+    job = _claimed_job(client, "prof1-1")
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "step": "Đang chờ kết quả..."}])
+    rec = client.get(f"/api/design-jobs/{job['jobId']}").json()
+    assert rec["stage"]["name"] == "Đang chờ kết quả..." and rec["stageSeenAt"]
+    assert [s["name"] for s in rec["steps"]] == ["Đã nhận job (ChatGPT)", "Đang chờ kết quả..."]
+    assert rec["steps"][0]["seconds"] is not None and rec["status"] == "PROCESSING"
+
+
+def test_design_the_extension_lost_goes_back_to_the_queue_in_seconds(client, empty_queue):
+    store = client.app.state.design_jobs
+    job = _claimed_job(client, "prof1-1")
+    _hb(client, [])  # just claimed: the tab may not have reported it yet
+    assert store.get(job["jobId"])["status"] == "PROCESSING"
+    _recent(store, job["jobId"], "claimedAt", 40)
+    _hb(client, [])  # first heartbeat without it: noted
+    assert store.get(job["jobId"])["status"] == "PROCESSING" and store.get(job["jobId"])["missingSince"]
+    _hb(client, [], profile="other")  # another profile's heartbeat says nothing about it
+    _recent(store, job["jobId"], "missingSince", 31)
+    _hb(client, [])
+    rec = store.get(job["jobId"])
+    assert rec["status"] == "PENDING" and "không còn giữ Design này" in rec["lastError"] and rec["retries"] == 1
+
+
+def test_listed_design_is_not_requeued_and_old_extensions_are_left_alone(client, empty_queue):
+    store = client.app.state.design_jobs
+    job = _claimed_job(client, "prof1-1")
+    _recent(store, job["jobId"], "claimedAt", 200)
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "step": "Đang gửi kết quả về Web App"}])
+    client.post("/api/extension/heartbeat", json={"profileId": "prof1", "version": "3.2.0", "running": True})
+    assert store.get(job["jobId"])["status"] == "PROCESSING"  # no activeJobs field: no orphan check
+
+
+def test_user_can_requeue_a_stuck_design_and_a_late_image_is_still_taken(client, empty_queue):
+    job = _claimed_job(client, "prof1-1")
+    res = client.post(f"/api/design-jobs/{job['jobId']}/requeue")
+    assert res.status_code == 200 and res.json()["status"] == "PENDING" and "giao lại" in res.json()["lastError"]
+    assert client.post(f"/api/design-jobs/{job['jobId']}/requeue").status_code == 409  # not PROCESSING any more
+    late = client.post("/api/extension/submit-result", json={
+        "jobId": job["jobId"], "workerId": "prof1-1", "image": _b64(_design()), "late": True})
+    assert late.status_code == 200 and late.json()["status"] == "COMPLETED"  # ChatGPT's image is not lost
+
+
+# ---- Gemini QA khắt khe: tiêu chí, kiểm tra kỹ thuật, PASS / RETRY / FAIL ----
+_GOOD = {"text_accuracy": 98, "layout_proportion": 95, "colour_tone_stroke": 94, "sharpness_edges": 93,
+         "negative_space_background": 96}
+
+
+def _answer(scores=None, issues=(), overall=95):
+    return {"score": overall, "status": "PASS",
+            "criteria": {k: {"score": v, "note": "ok"} for k, v in (scores or _GOOD).items()},
+            "issues": list(issues), "textNote": "Chữ đúng", "visualNote": "Sạch", "summaryVi": "Đạt"}
+
+
+def _checks(ok=True):
+    from pod_studio.services.qa_checks import _check
+    return {"ok": ok, "checks": [_check("export_size", ok, "critical", "Kích thước nhà in",
+                                        "Xuất 4500x5000 px, chuẩn MKP front là 4500x5100 px",
+                                        "Re-export at exactly 4500x5100 px.")]}
+
+
+def test_strict_qa_passes_only_a_clean_print_ready_design():
+    from pod_studio.services.design_jobs import normalize_qa_result
+
+    good = normalize_qa_result(_answer(), _checks())
+    assert good["verdict"] == "PASS" and good["decision"] == "PASS" and good["blockers"] == []
+    assert good["weightedScore"] == 96 and good["score"] == 95  # stricter of Gemini's grade and the weights
+    typo = normalize_qa_result(_answer(issues=[{"criterion": "text_accuracy", "severity": "critical",
+                                                "where": "chữ HUMANS", "problem": "thiếu chữ N", "fix": "Write HUMANS"}]))
+    assert typo["decision"] == "RETRY" and typo["verdict"] == "FAIL" and "thiếu chữ N" in typo["blockers"][0]
+    text_low = normalize_qa_result(_answer({**_GOOD, "text_accuracy": 93}))
+    assert text_low["decision"] == "RETRY" and "cần ≥ 95" in text_low["blockers"][0]
+    hole = normalize_qa_result(_answer({**_GOOD, "negative_space_background": 70}))
+    assert hole["decision"] == "RETRY" and hole["score"] <= 90  # weighted score drags it down
+    minor = normalize_qa_result(_answer(issues=[{"criterion": "sharpness_edges", "severity": "minor",
+                                                 "where": "góc dưới", "problem": "hơi mờ", "fix": "sharper"}]))
+    assert minor["decision"] == "PASS"  # a barely visible defect alone does not block
+    wrong_size = normalize_qa_result(_answer(), _checks(ok=False))
+    assert wrong_size["decision"] == "RETRY" and "Kích thước nhà in" in wrong_size["blockers"][0]
+    legacy = normalize_qa_result({"score": 94, "status": "PASS", "textNote": "", "visualNote": "", "summaryVi": ""})
+    assert legacy["verdict"] == "PASS"  # old 5-key answer still understood
+
+
+def test_retry_feedback_lists_each_defect_with_its_fix():
+    from pod_studio.services.design_jobs import normalize_qa_result, qa_feedback
+
+    result = normalize_qa_result(_answer(issues=[{"criterion": "negative_space_background", "severity": "critical",
+                                                  "where": "chữ O trong HOUSES", "problem": "lỗ bị tô kín",
+                                                  "fix": "Open the hole inside the O"}]), _checks(ok=False))
+    text = qa_feedback({"result": result})
+    assert "chữ O trong HOUSES" in text and "FIX: Open the hole inside the O" in text
+    assert "Re-export at exactly 4500x5100 px." in text and text.startswith("PREVIOUS ATTEMPT REJECTED")
+
+
+def test_technical_checks_catch_size_tint_and_empty_designs(tmp_path):
+    from pod_studio.services.qa_checks import run_checks
+
+    spec = {"provider": "Burger", "area": "back", "width": 4200, "height": 4800}
+    clean = Image.new("RGBA", (1050, 1200), (0, 0, 0, 0))
+    ImageDraw.Draw(clean).rectangle([200, 200, 850, 1000], fill=(20, 40, 160, 255))
+    clean.save(tmp_path / "clean.png")
+    ok = run_checks(tmp_path / "clean.png", spec, (4200, 4800), "#FF00FF")
+    assert ok["ok"] and all(c["ok"] for c in ok["checks"])
+    bad_size = run_checks(tmp_path / "clean.png", spec, (4500, 5100), "#FF00FF")
+    assert not bad_size["ok"] and next(c for c in bad_size["checks"] if c["id"] == "export_size")["severity"] == "critical"
+    halo = clean.copy()
+    ImageDraw.Draw(halo).rectangle([196, 196, 854, 1004], outline=(255, 0, 255, 128), width=4)
+    halo.save(tmp_path / "halo.png")
+    tinted = run_checks(tmp_path / "halo.png", spec, (4200, 4800), "#FF00FF")
+    assert not tinted["ok"] and not next(c for c in tinted["checks"] if c["id"] == "key_residue")["ok"]
+    Image.new("RGBA", (500, 500), (0, 0, 0, 0)).save(tmp_path / "empty.png")
+    assert not run_checks(tmp_path / "empty.png", spec, (4200, 4800), "#FF00FF")["ok"]
+    small = run_checks(tmp_path / "clean.png", {**spec, "width": 9000, "height": 10000}, (9000, 10000), None)
+    assert next(c for c in small["checks"] if c["id"] == "source_resolution")["severity"] == "warn"
+
+
+def test_qa_prompt_carries_print_context_and_result_is_logged(client, empty_qa_queue):
+    batch_id, ids = _finished_batch(client, [(200, 0, 0)])
+    client.post(f"/api/design-jobs/{ids[0]}/print", json={"provider": "Burger", "area": "back", "promptMode": "prompt_2"})
+    job = client.get(qa_url()).json()["job"]
+    prompt = job["prompt"]
+    assert "Burger, back print area, exported at exactly 4200x4800 px" in prompt and "prompt_2" in prompt
+    assert "O A B D P R Q 0 4 6 8 9" in prompt and "Measured by the system" in prompt and '"issues"' in prompt
+    rec = client.get(f"/api/design-jobs/{ids[0]}").json()
+    assert {c["id"] for c in rec["qa"]["checks"]["checks"]} >= {"export_size", "coverage", "soft_edges", "specks"}
+    answer = _answer(issues=[{"criterion": "text_accuracy", "severity": "critical", "where": "dòng 2",
+                              "problem": "sai chính tả", "fix": "Spell it exactly"}])
+    res = client.post("/api/extension/qa-result", json={"jobId": ids[0], "workerId": "prof1-q1", "result": answer})
+    assert res.status_code == 200, res.text
+    redo = client.get(f"/api/design-jobs/{ids[0]}").json()  # RETRY: the run loop sent it back to ChatGPT
+    done = redo["previousAttempt"]["qa"]["result"]
+    assert redo["status"] == "PENDING" and redo["run"] == 2
+    assert done["decision"] == "RETRY" and done["issues"][0]["where"] == "dòng 2" and done["criteria"]
+    assert "dòng 2: sai chính tả → FIX: Spell it exactly" in redo["prompt"]  # the fix list goes to ChatGPT
+    logs = list((client.app.state.settings.jobs_dir / ids[0]).glob("qa_run1_try*.json"))
+    assert len(logs) == 1 and json.loads(logs[0].read_text(encoding="utf-8"))["result"]["decision"] == "RETRY"
+    assert client.get("/api/qa-policy").json()["passScore"] == 90
+
+
+# ---- image did not come back from ChatGPT: chat id, 📥 refetch, dead profiles ----
+
+CHAT = "6a1b2c3d-1111-2222-3333-444455556666"
+
+
+def test_heartbeat_remembers_the_chatgpt_chat_of_each_try(client, empty_queue):
+    job = _claimed_job(client, "prof1-1")
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "step": "Đã gửi prompt", "conversationId": CHAT}])
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "step": "Đã gửi prompt", "conversationId": CHAT}])
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "conversationId": "bad id!"}])
+    rec = client.get(f"/api/design-jobs/{job['jobId']}").json()
+    assert [c["id"] for c in rec["conversations"]] == [CHAT]
+    assert rec["conversations"][0]["workerId"] == "prof1-1"
+
+
+def test_refetch_needs_a_known_chat_and_an_unfinished_design(client, empty_queue):
+    job = _claimed_job(client, "prof1-1")
+    res = client.post(f"/api/design-jobs/{job['jobId']}/refetch")
+    assert res.status_code == 409 and res.json()["error"]["code"] == "no_conversation"
+
+
+def test_refetch_is_handed_to_the_extension_and_a_late_image_completes(client, empty_queue):
+    store = client.app.state.design_jobs
+    job = _claimed_job(client, "prof1-1")
+    _hb(client, [{"jobId": job["jobId"], "workerId": "prof1-1", "step": "Đang chờ ảnh", "conversationId": CHAT}])
+    # the tab gave up (image never showed on the page) → back to the queue
+    client.post("/api/extension/submit-result", json={"jobId": job["jobId"], "workerId": "prof1-1",
+                                                      "error": "Hết thời gian chờ ảnh"})
+    assert store.get(job["jobId"])["status"] == "PENDING"
+
+    rec = client.post(f"/api/design-jobs/{job['jobId']}/refetch").json()
+    assert rec["refetch"]["status"] == "requested" and rec["refetch"]["conversations"] == [CHAT]
+    reply = _hb(client, []).json()
+    assert reply["refetch"] == [{"jobId": job["jobId"], "conversations": [CHAT]}]
+
+    client.post("/api/extension/refetch-status", json={"jobId": job["jobId"], "workerId": "prof1-r", "state": "running"})
+    assert _hb(client, []).json()["refetch"] == []  # running: not handed out twice
+    _recent(store, job["jobId"], "claimedAt", 0)
+    store._jobs[job["jobId"]]["refetch"]["startedAt"] = "2000-01-01T00:00:00Z"
+    store._jobs[job["jobId"]]["refetch"]["requestedAt"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+    assert len(_hb(client, []).json()["refetch"]) == 1  # never reported back: handed out again
+
+    res = client.post("/api/extension/submit-result", json={
+        "jobId": job["jobId"], "workerId": "prof1-r", "image": _b64(_design(), "PNG"), "late": True})
+    assert res.json()["status"] == "COMPLETED"
+    done = store.get(job["jobId"])
+    assert done["refetch"]["status"] == "done"
+    assert _hb(client, []).json()["refetch"] == []
+    assert client.post(f"/api/design-jobs/{job['jobId']}/refetch").status_code == 409
+
+
+def test_refetch_failure_is_shown_and_can_be_asked_again(client, empty_queue):
+    store = client.app.state.design_jobs
+    job = _claimed_job(client, "prof1-1")
+    store.note_conversation(job["jobId"], CHAT, "prof1-1")
+    client.post(f"/api/design-jobs/{job['jobId']}/refetch")
+    client.post("/api/extension/refetch-status", json={
+        "jobId": job["jobId"], "state": "failed", "error": "chat 6a1b…: ảnh chưa tạo xong"})
+    rec = store.get(job["jobId"])
+    assert rec["refetch"]["status"] == "failed" and "chưa tạo xong" in rec["refetch"]["error"]
+    assert _hb(client, []).json()["refetch"] == []
+    assert client.post(f"/api/design-jobs/{job['jobId']}/refetch").json()["refetch"]["status"] == "requested"
+    assert client.post("/api/extension/refetch-status", json={"jobId": job["jobId"], "state": "x"}).status_code == 400
+
+
+def test_design_held_by_a_silent_profile_goes_back_to_the_queue(client, empty_queue):
+    store = client.app.state.design_jobs
+    job = _claimed_job(client, "dead01-1")
+    _hb(client, [], profile="dead01")
+    _hb(client, [], profile="live01")
+    assert store.get(job["jobId"])["status"] == "PROCESSING"
+    _recent(store, job["jobId"], "claimedAt", 120)
+    client.app.state.extension_profiles["dead01"]["ts"] -= 120  # no heartbeat for 2 minutes
+    _hb(client, [], profile="live01")
+    rec = store.get(job["jobId"])
+    assert rec["status"] == "PENDING" and "ngừng báo về" in rec["lastError"]
+
+
+def test_pending_cards_show_their_place_in_the_queue(client, empty_queue):
+    old = client.post("/api/batches", json={"total": 1}).json()["batchId"]
+    new = client.post("/api/batches", json={"total": 2}).json()["batchId"]
+    _upload(client, encode_png(Image.new("RGB", (40, 40), "red")), batch_id=old, index="0")
+    for i in range(2):
+        _upload(client, encode_png(Image.new("RGB", (40, 40), "blue")), batch_id=new, index=str(i))
+    first = client.get(f"/api/batches/{old}").json()["jobs"][0]
+    jobs = client.get(f"/api/batches/{new}").json()["jobs"]
+    places = sorted(j["queuePosition"] for j in jobs)
+    # right behind the older batch in the ChatGPT queue (claim order)
+    assert places == [first["queuePosition"] + 1, first["queuePosition"] + 2]
+    assert all(j["queueTotal"] >= 3 for j in jobs)
+
+
+# ---- a new batch runs alone: older designs are paused ------------------------
+
+def test_new_batch_pauses_older_designs_and_refuses_their_late_images(client, empty_queue, empty_qa_queue):
+    store = client.app.state.design_jobs
+    old_qa_batch, old_qa = _finished_batch(client, [(10, 10, 10)])        # QA pair waiting for Gemini
+    running = _claimed_job(client, "prof1-1")                              # a ChatGPT tab is drawing it
+    waiting = _upload(client, encode_png(Image.new("RGB", (40, 40), "green"))).json()  # still queued
+    assert store.get(waiting["jobId"])["status"] == "PENDING"
+
+    new = client.post("/api/batches", json={"total": 1}).json()["batchId"]
+    mine = _upload(client, encode_png(Image.new("RGB", (40, 40), "blue")), batch_id=new, index="0").json()
+    res = client.post("/api/queue/isolate", json={"keepBatchId": new}).json()
+    assert res["paused"] >= 2 and res["qaPaused"] >= 1 and res["stoppedTabs"] >= 1
+
+    for job_id in (running["jobId"], waiting["jobId"]):
+        rec = store.get(job_id)
+        assert rec["status"] == "DRAFT" and rec["pausedAt"] and "Tạm dừng" in rec["lastError"]
+    qa = store.get(old_qa[0])["qa"]
+    assert qa["status"] == "QA_ERROR" and qa["errorLabel"] == "tạm dừng"
+    assert client.get(qa_url()).json()["job"] is None            # Gemini gets no old pair
+    assert store.get(mine["jobId"])["status"] in ("DRAFT", "PENDING") and not store.get(mine["jobId"]).get("pausedAt")
+
+    # the tab still drawing the old design is told to stop; its late image is refused
+    reply = _hb(client, [{"jobId": running["jobId"], "workerId": "prof1-1"}]).json()
+    assert running["jobId"] in reply["stop"]
+    late = client.post("/api/extension/submit-result", json={
+        "jobId": running["jobId"], "workerId": "prof1-1", "image": _b64(_design(), "PNG"), "late": True})
+    assert late.status_code == 409 and late.json()["error"]["code"] == "job_paused"
+    assert store.get(running["jobId"])["status"] == "DRAFT"
+
+    # only the new design is handed to ChatGPT
+    client.post(f"/api/batches/{new}/start", json={})
+    claimed = client.get(next_job_url("prof1-1")).json()["job"]
+    assert claimed["jobId"] == mine["jobId"]
+    assert client.get(next_job_url("prof1-2")).json()["job"] is None
+
+    # ▶ Tách on a paused design runs it again (pause flag cleared)
+    store.start([waiting["jobId"]])
+    rec = store.get(waiting["jobId"])
+    assert rec["status"] == "PENDING" and not rec.get("pausedAt") and not rec["lastError"]

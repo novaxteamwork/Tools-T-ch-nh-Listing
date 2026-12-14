@@ -21,7 +21,9 @@ const TAB_PATTERNS = ["https://chatgpt.com/*", "https://chat.openai.com/*"];
 const LOOP_MS = 1000;
 const POLL_MS = 2500;               // per idle slot: how often to ask for work
 const TICK_MS = 2000;               // wake-up message to busy tabs (timers in background tabs are throttled)
-const JOB_TIMEOUT_MS = 175 * 1000;  // the web app requeues a job after 180 s
+const API_TIMEOUT_MS = 60 * 1000;       // any call to the web app (a result upload is a few MB)
+const DOWNLOAD_TIMEOUT_MS = 30 * 1000;  // ChatGPT's result image
+const JOB_TIMEOUT_MS = 320 * 1000;  // 2 messages (tailored prompt + image); the web app requeues after 330 s
 const TAB_LOAD_TIMEOUT_MS = 45000;
 const RATE_LIMIT_PAUSE_MS = 30000;
 const ERROR_PAUSE_MS = 5000;        // after a tab-level failure (tab crashed, not logged in...)
@@ -125,7 +127,10 @@ function withTimeout(promise, ms, label) {
 // web app always knows which build is talking to it.
 async function api(settings, path, init = {}) {
   const headers = { ...(init.headers || {}), "X-Extension-Version": VERSION };
-  const res = await fetch(`${settings.webAppUrl}${path}`, { cache: "no-store", ...init, headers });
+  // Bounded: a hung request must never keep a slot "busy" / "cleaning" forever.
+  const res = await fetch(`${settings.webAppUrl}${path}`, {
+    cache: "no-store", signal: AbortSignal.timeout(API_TIMEOUT_MS), ...init, headers,
+  });
   let data = null;
   try { data = await res.json(); } catch (_) { /* not JSON */ }
   if (!res.ok) {
@@ -306,6 +311,11 @@ async function runSlot(s, settings) {
     }
     return;
   }
+  // endJob (started by the tab's result message, outside slotLocks) keeps the
+  // slot in "cleaning" while it reports and opens a new chat: claiming a job
+  // then would let endJob navigate the tab away from it and flip the slot back
+  // to idle, losing the job (the stuck "Đang tách… 273s" designs).
+  if (s.state !== "idle") return;
   if (!settings.running || pool.lock || now < (s.pausedUntil || 0) || now < (s.notBefore || 0)) return;
   if (!(pool.queue.pending > 0)) return; // nothing waiting: don't open a tab or poll
   if (now - (s.lastPoll || 0) < POLL_MS) return;
@@ -342,11 +352,15 @@ async function runSlot(s, settings) {
   const custom = (settings.prompt || "").trim();
   const prompt = !custom ? job.prompt
     : job.backgroundInstruction ? `${custom}\n\n${job.backgroundInstruction}` : custom;
+  // Chế độ Prompt 2 (the web app sends the stage prompts only for it): ChatGPT
+  // first writes a JSON spec + tailored_prompt for this photo, then draws from
+  // it. Prompt 1, and any job while a custom popup prompt is set: one message.
+  const twoStage = !custom && job.analysisPrompt && job.imagePromptTemplate;
   log(`slot ${s.n} (${s.workerId}) nhận job ${job.jobId} [${job.image.filename}] ` +
     `${job.image.width}x${job.image.height}, ${Math.round((job.image.base64.length * 3) / 4 / 1024)} KB`);
   setSlot(s, {
     state: "busy", jobId: job.jobId, fileName: job.image.filename, startedAt: Date.now(),
-    step: "Đã nhận job", fresh: false, note: null,
+    step: "Đã nhận job", stepSince: Date.now(), fresh: false, note: null,
   });
   try {
     await ensureContentScript(s.tabId);
@@ -354,6 +368,9 @@ async function runSlot(s, settings) {
       type: "POD_RUN_JOB",
       job: {
         jobId: job.jobId, prompt, image: job.image,
+        analysisPrompt: twoStage ? job.analysisPrompt : null,
+        imagePromptTemplate: twoStage ? job.imagePromptTemplate : null,
+        tailoredPlaceholder: job.tailoredPlaceholder || "{{TAILORED_IMAGE_PROMPT}}",
         kind: "DESIGN", workerId: s.workerId, fileName: job.image.filename,
         webAppUrl: settings.webAppUrl,
       },
@@ -371,7 +388,8 @@ async function endJob(s, { image, error, rateLimited }, pauseMs = 0) {
   const jobId = s.jobId;
   if (!jobId) return;
   const settings = await getSettings();
-  setSlot(s, { state: "cleaning", jobId: null, step: null, note: "Đang gửi kết quả..." });
+  setSlot(s, { state: "cleaning", jobId: null, submittingJobId: jobId, step: "Đang gửi kết quả về Web App",
+    stepSince: Date.now(), note: "Đang gửi kết quả..." });
   let ok = false;
   let message = error || null;
   try {
@@ -396,6 +414,7 @@ async function endJob(s, { image, error, rateLimited }, pauseMs = 0) {
   }
   image = null;
   setSlot(s, {
+    submittingJobId: null,
     lastJob: { jobId, ok, error: message, at: Date.now() },
     pausedUntil: Date.now() + (rateLimited ? RATE_LIMIT_PAUSE_MS : pauseMs),
     note: rateLimited ? "ChatGPT giới hạn tốc độ — nghỉ 30s" : null,
@@ -414,7 +433,8 @@ async function endJob(s, { image, error, rateLimited }, pauseMs = 0) {
     log(`slot ${s.n}: không mở được đoạn chat mới: ${err.message}`);
     setSlot(s, { fresh: false });
   }
-  setSlot(s, { state: "idle" });
+  // Only this endJob's own "cleaning" turns back to idle (never a newer state).
+  if (pool.slots[s.n] === s && s.state === "cleaning" && !s.jobId) setSlot(s, { state: "idle", step: null });
 }
 
 // ---- result image download -------------------------------------------------
@@ -433,7 +453,7 @@ async function downloadImage(url) {
   let lastError = "không rõ";
   for (const credentials of ["include", "omit"]) {
     try {
-      const res = await fetch(url, { credentials });
+      const res = await fetch(url, { credentials, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
       const type = (res.headers.get("content-type") || "").split(";")[0];
       if (!res.ok) { lastError = `HTTP ${res.status}`; continue; }
       if (!type.startsWith("image/")) { lastError = `không phải ảnh (${type})`; continue; }
@@ -455,9 +475,26 @@ async function resultImage(msg, tabId) {
     return await downloadImage(msg.imageUrl);
   } catch (err) {
     log(`${err.message} → nhờ tab ${tabId} tự đọc ảnh`);
-    const reply = await chrome.tabs.sendMessage(tabId, { type: "POD_READ_IMAGE", url: msg.imageUrl });
+    const reply = await withTimeout(chrome.tabs.sendMessage(tabId, { type: "POD_READ_IMAGE", url: msg.imageUrl }),
+      DOWNLOAD_TIMEOUT_MS, "tab đọc ảnh kết quả").catch((e) => ({ error: e.message }));
     if (reply && reply.dataUrl) return reply.dataUrl;
     throw new Error(`${err.message}; tab cũng không đọc được (${(reply && reply.error) || "không phản hồi"})`);
+  }
+}
+
+// A finished image for a job this slot no longer holds (it timed out, or the
+// slot lost track of it): still hand it in — the web app accepts a late
+// result for any design not completed yet, so ChatGPT's work is not lost.
+async function rescueResult(msg, tabId, s) {
+  const workerId = msg.workerId || (s && s.workerId) || null;
+  log(`job ${msg.jobId}: ảnh về sau khi slot đã thôi giữ job → vẫn nộp cho Web App (${workerId || "?"})`);
+  try {
+    const image = await resultImage(msg, tabId);
+    const reply = await api(await getSettings(), "/api/extension/submit-result",
+      postJson({ jobId: msg.jobId, workerId, image, late: true }));
+    log(`job ${msg.jobId}: đã nộp ảnh muộn → ${reply && reply.status}`);
+  } catch (err) {
+    log(`job ${msg.jobId}: không nộp được ảnh muộn: ${err.message}`);
   }
 }
 
@@ -510,17 +547,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       return;
     }
+    if (msg && msg.type === "POD_TAILORED_PROMPT") {
+      // Prompt 2, stage A done: the web app parses ChatGPT's reply (JSON spec +
+      // tailored_prompt), stores it for review and sends the prompt back.
+      const s = tabId ? slotByTab(tabId) : null;
+      try {
+        const data = await api(await getSettings(), "/api/extension/tailored-prompt", postJson({
+          jobId: msg.jobId, workerId: s ? s.workerId : null, reply: msg.reply || null,
+          tailoredPrompt: msg.tailoredPrompt || null, spec: msg.spec || null,
+        }));
+        log(`job ${msg.jobId}: đã lưu tailored_prompt (${data.chars} ký tự, JSON đặc tả: ${data.hasSpec ? "có" : "không"})`);
+        if (s) setSlot(s, { step: "Chặng B: ChatGPT tạo Design theo prompt riêng" });
+        return sendResponse({ ok: true, tailoredPrompt: data.tailoredPrompt });
+      } catch (err) {
+        log(`job ${msg.jobId}: không lưu được tailored_prompt: ${err.message}`);
+        return sendResponse({ ok: false, error: err.message });
+      }
+    }
     sendResponse({ ok: true });
     if (msg && /^POD_QA_/.test(msg.type)) return onQaMessage(msg, tabId);
     const s = tabId ? slotByTab(tabId) : null;
     if (!msg || !msg.jobId || !s || s.jobId !== msg.jobId || s.state !== "busy") {
+      if (msg && msg.type === "POD_JOB_RESULT" && msg.jobId) return rescueResult(msg, tabId, s);
       if (msg && msg.jobId) log(`bỏ qua tin nhắn ${msg.type} của job ${msg.jobId} (không còn chạy ở tab ${tabId})`);
       return;
     }
     if (msg.type === "POD_JOB_PROGRESS") {
-      setSlot(s, { step: msg.step });
+      if (msg.conversationId && (s.convJob !== msg.jobId || s.conversationId !== msg.conversationId)) {
+        setSlot(s, { conversationId: msg.conversationId, convJob: msg.jobId });
+        log(`slot ${s.n}: job ${msg.jobId} chạy trong chat ${msg.conversationId}`);
+      }
+      if (msg.step !== s.step) setSlot(s, { step: msg.step, stepSince: Date.now() });
     } else if (msg.type === "POD_JOB_RESULT") {
-      setSlot(s, { step: "Đang tải ảnh kết quả..." });
+      setSlot(s, { step: "Đang tải ảnh kết quả từ ChatGPT", stepSince: Date.now() });
       try {
         const image = await resultImage(msg, tabId);
         await endJob(s, { image });
@@ -564,7 +623,7 @@ const onGemini = (url) => (url || "").startsWith("https://gemini.google.com/");
 // A pair normally takes 15–30 s (upload + answer). After 45 s the tab is
 // taken as stuck: closed, replaced by a new one, the pair requeued (the web
 // app gives up after 2 requeues; its own safety net is 50 s).
-const QA_JOB_TIMEOUT_MS = 45 * 1000;
+const QA_JOB_TIMEOUT_MS = 170 * 1000;  // upload + 2 answers of up to 75 s (strict QA JSON)
 const QA_STEP_TIMEOUT_MS = 60 * 1000;    // opening / cleaning / claiming stuck this long → new tab
 const QA_ROTATE_MS = 4000;               // active tab rotation in the QA window
 const QA_FRESH_SETTLE_MS = 2500;         // after loading /app, before checking the chat is empty
@@ -621,8 +680,39 @@ async function closeQaSlot(s, why) {
   }
 }
 
+// Gemini tabs live in one small "POD QA" window of their own (unless turned
+// off in the popup): there they are the visible tab of a visible window, so
+// Gemini renders its answer, the image previews and the sent message. Behind
+// the web app tab they are hidden and Gemini stalls ('{ "score":' only,
+// "không đính kèm được ảnh", "hết thời gian gửi tin nhắn").
+async function qaWindowAlive(id) {
+  if (!id) return false;
+  try { const w = await chrome.windows.get(id); return w && w.type === "normal"; } catch (_) { return false; }
+}
+async function openQaTabInWindow(url) {
+  if (await qaWindowAlive(pool.qaWindowId)) {
+    return chrome.tabs.create({ url, active: true, windowId: pool.qaWindowId });
+  }
+  let left, top;
+  try {
+    const main = pool.webAppWindowId ? await chrome.windows.get(pool.webAppWindowId) : null;
+    if (main) { left = Math.max(0, main.left + main.width - 560); top = main.top + 60; }
+  } catch (_) { /* default position */ }
+  let win;
+  try {
+    win = await chrome.windows.create({ url, focused: false, type: "normal", width: 540, height: 760, left, top });
+  } catch (_) {
+    win = await chrome.windows.create({ url, focused: false, type: "normal", width: 540, height: 760 }); // position refused
+  }
+  pool.qaWindowId = win.id;
+  savePool();
+  log(`QA: mở cửa sổ riêng ${win.id} cho tab Gemini (để cửa sổ này hiện trên màn hình)`);
+  return win.tabs[0];
+}
+
 async function openQaTab(s) {
-  const tab = await openBesideWebApp(GEMINI_URL);
+  const settings = await getSettings();
+  const tab = settings.qaSeparateWindow === false ? await openBesideWebApp(GEMINI_URL) : await openQaTabInWindow(GEMINI_URL);
   setSlot(s, { tabId: tab.id });
   try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch (_) { /* older Chrome */ }
   await qaChatReady(s);
@@ -836,11 +926,27 @@ let lastRotate = 0;
 let rotateIndex = 0;
 const QA_FLICK_MS = 300;
 async function qaRotate() {
-  if (Date.now() - lastRotate < QA_ROTATE_MS || !pool.webAppWindowId) return;
+  if (Date.now() - lastRotate < QA_ROTATE_MS) return;
   lastRotate = Date.now();
   const stalled = Object.values(pool.qaSlots).filter((s) => s.tabId && s.state === "busy"
     && Date.now() - (s.stepAt || s.startedAt || 0) >= QA_ROTATE_MS);
   if (!stalled.length) return;
+  // Own QA window: show the busy tab that waited longest (stays shown until
+  // the next turn; the user's own window is never touched).
+  if (await qaWindowAlive(pool.qaWindowId)) {
+    const inWindow = [];
+    for (const q of stalled) {
+      try { const tab = await chrome.tabs.get(q.tabId); if (tab.windowId === pool.qaWindowId) inWindow.push({ q, tab }); } catch (_) { /* gone */ }
+    }
+    const hidden = inWindow.filter((x) => !x.tab.active)
+      .sort((a, b) => (a.q.stepAt || a.q.startedAt || 0) - (b.q.stepAt || b.q.startedAt || 0));
+    if (hidden.length) {
+      await chrome.tabs.update(hidden[0].q.tabId, { active: true }).catch(() => {});
+      return;
+    }
+    if (inWindow.length) return;
+  }
+  if (!pool.webAppWindowId) return;
   const s = stalled[rotateIndex++ % stalled.length];
   try {
     const [current] = await chrome.tabs.query({ active: true, windowId: pool.webAppWindowId });
@@ -919,6 +1025,77 @@ async function pausePool() {
   return { ok: true };
 }
 
+// ---- "📥 Lấy lại ảnh" ----------------------------------------------------------
+// The web app asks for the finished image of a design straight from the
+// ChatGPT chat(s) it ran in. Any ChatGPT tab of this profile reads it through
+// ChatGPT's own data API (same origin, its login) — no new generation — and
+// the image is handed in as a late result.
+const REFETCH_TIMEOUT_MS = 60 * 1000;
+const refetchInFlight = new Set();
+
+async function refetchTab() {
+  const slotTabs = Object.values(pool.slots).map((s) => s.tabId).filter(Boolean);
+  const tabs = await chrome.tabs.query({ url: ["https://chatgpt.com/*", "https://chat.openai.com/*"] });
+  const ordered = [...tabs.filter((t) => slotTabs.includes(t.id)), ...tabs.filter((t) => !slotTabs.includes(t.id))];
+  for (const tab of ordered) {
+    if (tab.discarded) continue;
+    try {
+      await ensureContentScript(tab.id);
+      return tab.id;
+    } catch (_) { /* next tab */ }
+  }
+  return null;
+}
+
+async function runRefetches(settings, list) {
+  const id = await profileId();
+  const workerId = `${id}-r`;
+  for (const req of list) {
+    if (refetchInFlight.has(req.jobId)) continue;
+    refetchInFlight.add(req.jobId);
+    (async () => {
+      const report = (state, error) => api(settings, "/api/extension/refetch-status",
+        postJson({ jobId: req.jobId, workerId, state, error: error || null })).catch(() => {});
+      try {
+        await report("running");
+        const tabId = await refetchTab();
+        if (!tabId) throw new Error("Không có tab ChatGPT nào mở để đọc lại ảnh (hãy mở chatgpt.com)");
+        log(`lấy lại ảnh job ${req.jobId}: đọc ${req.conversations.length} chat qua tab ${tabId}`);
+        const reply = await withTimeout(chrome.tabs.sendMessage(tabId, {
+          type: "POD_REFETCH", jobId: req.jobId, conversations: req.conversations,
+        }), REFETCH_TIMEOUT_MS, "tab đọc lại ảnh");
+        if (!reply || (!reply.dataUrl && !reply.imageUrl)) throw new Error((reply && reply.error) || "tab không trả ảnh");
+        const image = await resultImage(reply, tabId);
+        const done = await api(settings, "/api/extension/submit-result",
+          postJson({ jobId: req.jobId, workerId, image, late: true }));
+        log(`lấy lại ảnh job ${req.jobId}: OK (chat ${reply.conversationId}) → ${done && done.status}`);
+      } catch (err) {
+        log(`lấy lại ảnh job ${req.jobId} lỗi: ${err.message}`);
+        await report("failed", err.message);
+      } finally {
+        refetchInFlight.delete(req.jobId);
+      }
+    })();
+  }
+}
+
+// ---- a new batch paused the old designs: tabs still on them stop at once ----
+function stopPausedJobs(jobIds) {
+  for (const s of Object.values(pool.slots)) {
+    if (s.state === "busy" && jobIds.includes(s.jobId)) {
+      log(`slot ${s.n}: Design ${s.jobId} đã bị tạm dừng (lô mới) → đóng tab, mở tab sạch cho lô mới`);
+      closeSlot(s, "Design bị tạm dừng vì lô mới");
+    }
+  }
+  for (const q of Object.values(pool.qaSlots)) {
+    if (q.state === "busy" && jobIds.includes(q.jobId)) {
+      log(`QA ${q.n}: cặp ${q.jobId} đã bị tạm dừng (lô mới) → đóng tab Gemini`);
+      qaLocks.delete(q.n);
+      closeQaSlot(q, "cặp QA bị tạm dừng vì lô mới");
+    }
+  }
+}
+
 // ---- heartbeat -------------------------------------------------------------
 let lastHeartbeat = 0;
 
@@ -938,11 +1115,23 @@ async function heartbeat(settings, id, force = false, takeover = false) {
       tabCount: settings.tabCount,
       busyTabs: slots.concat(Object.values(pool.qaSlots || {})).filter((s) => s.state === "busy").length,
       takeover,
+      // The designs this profile's tabs really hold, and the step each is on:
+      // the web app logs step timings and hands an abandoned design to
+      // another tab right away instead of after the 5.5 min timeout.
+      qaJobs: Object.values(pool.qaSlots || {}).filter((q) => q.state === "busy" && q.jobId).map((q) => q.jobId),
+      activeJobs: slots.flatMap((s) => {
+        const jobId = s.state === "busy" ? s.jobId : s.submittingJobId;
+        return jobId ? [{ jobId, workerId: s.workerId, step: s.step || null,
+          stepSeconds: s.stepSince ? Math.round((Date.now() - s.stepSince) / 1000) : null,
+          conversationId: s.convJob === jobId ? s.conversationId || null : null }] : [];
+      }),
     }));
     pool.webApp = { ok: true, error: null };
     if (typeof reply.pending === "number") pool.queue = { ...pool.queue, pending: reply.pending, at: Date.now() };
     if (typeof reply.qaPending === "number") pool.queue.qaPending = reply.qaPending;
     if (typeof reply.processing === "number") pool.queue.processing = reply.processing;
+    if (Array.isArray(reply.refetch) && reply.refetch.length) runRefetches(settings, reply.refetch);
+    if (Array.isArray(reply.stop) && reply.stop.length) stopPausedJobs(reply.stop);
     const wasLocked = !!pool.lock;
     pool.lock = reply.locked ? { activeProfile: reply.activeProfile } : null;
     if (pool.lock && !wasLocked) log(`profile Chrome khác (${reply.activeProfile}) đang chạy lô → profile này không nhận việc`);

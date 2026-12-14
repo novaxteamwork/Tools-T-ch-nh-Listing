@@ -34,14 +34,14 @@
     <!-- Main card -->
     <main class="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
       <h2 class="mb-1 font-semibold">Tách Design qua ChatGPT (hàng loạt)</h2>
-      <p class="mb-4 text-sm text-slate-500">Upload ảnh mẫu → ChatGPT tách Design (1 tab) → tách nền → Gemini chấm QA (Đạt &gt; 90, tự chạy lại tối đa 3 lượt) → chọn &amp; tải PNG trong suốt cho Designer.</p>
+      <p class="mb-4 text-sm text-slate-500">Upload ảnh mẫu → chọn nhà in &amp; vùng in → bấm Tách → ChatGPT tách Design (1 tab) → tách nền → Gemini chấm QA (Đạt &gt; 90, tự chạy lại tối đa 3 lượt) → chọn &amp; tải PNG trong suốt cho Designer.</p>
 
       <!-- Batch of up to 100 photos, worked by the Chrome extension's ChatGPT tab. -->
       <section id="batch-panel">
         <div id="batch-dropzone"
              class="mb-3 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300 bg-emerald-50/40 px-6 py-8 text-center transition">
           <p class="font-medium">Kéo &amp; thả ảnh mẫu vào đây</p>
-          <p class="mb-3 text-xs text-slate-500">Tối đa 100 ảnh · tự chạy ngay khi thả</p>
+          <p class="mb-3 text-xs text-slate-500">Tối đa 100 ảnh · chỉ tải lên, chưa tách cho tới khi bạn bấm Tách</p>
           <input id="batch-input" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.bmp" class="hidden" />
           <button id="batch-browse" type="button" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700">Chọn ảnh</button>
         </div>
@@ -102,7 +102,8 @@
         <div id="batch-dashboard" class="mt-6 hidden">
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
-              <span class="rounded-full bg-slate-200 px-2.5 py-1">Chờ <b id="cnt-pending">0</b></span>
+              <span class="rounded-full bg-sky-100 px-2.5 py-1 text-sky-800" title="Đã tải lên, chờ chọn nhà in / vùng in và bấm Tách">Chờ tách <b id="cnt-draft">0</b></span>
+              <span class="rounded-full bg-slate-200 px-2.5 py-1">Chờ ChatGPT <b id="cnt-pending">0</b></span>
               <span class="rounded-full bg-indigo-100 px-2.5 py-1 text-indigo-800">Đang tách <b id="cnt-processing">0</b></span>
               <span class="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">Tách nền <b id="cnt-cutout">0</b></span>
               <span class="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">Design xong <b id="cnt-done">0</b></span>
@@ -120,6 +121,16 @@
             <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200"><div id="batch-progress" class="h-1.5 bg-emerald-500 transition-all" style="width:0%"></div></div>
             <p class="mt-1.5 text-xs text-slate-500"><span id="batch-workers"></span> <span id="batch-qa-workers"></span></p>
             <p id="batch-warning" class="mt-1 hidden text-sm font-medium text-red-600"></p>
+            <!-- Nhà in + vùng in cho cả lô, rồi bấm Tách -->
+            <div id="print-bar" class="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-sky-200 bg-white p-2 text-xs">
+              <span class="font-semibold text-slate-700">🖨️ Nhà in, vùng in &amp; prompt:</span>
+              <select id="print-all-provider" class="rounded-lg border border-slate-300 bg-white px-2 py-1"></select>
+              <select id="print-all-area" class="rounded-lg border border-slate-300 bg-white px-2 py-1"></select>
+              <span id="print-all-size" class="text-slate-500"></span>
+              <select id="print-all-mode" class="rounded-lg border border-slate-300 bg-white px-2 py-1" title="Chế độ Prompt"></select>
+              <button id="print-apply-all" type="button" class="rounded-lg border border-sky-300 px-3 py-1.5 font-medium text-sky-800 hover:bg-sky-50" title="Đặt nhà in + vùng in + chế độ prompt này cho mọi Design của lô (Design đã tách: nhà in đổi khổ file xuất, chế độ prompt dùng cho lần tách lại)">Áp dụng cho tất cả</button>
+              <button id="start-all" type="button" disabled class="ml-auto rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white enabled:hover:bg-emerald-700 disabled:bg-slate-300">▶ Tách tất cả</button>
+            </div>
             <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
               <button id="batch-retry-failed" type="button" class="rounded-lg border border-red-300 px-3 py-1.5 text-red-700 hover:bg-red-50">Chạy lại ảnh lỗi</button>
               <button id="batch-reprocess" type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 hover:bg-slate-100" title="Tách nền + hậu kỳ lại các ảnh đã xong theo thông số đang chọn">Tách nền lại cả lô</button>
@@ -140,7 +151,7 @@
               </span>
             </div>
             <div class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
-              <span class="rounded-full bg-indigo-100 px-2.5 py-1 font-semibold text-indigo-800" title="Mọi file tải về (lẻ hay .ZIP) đều được phóng đúng 4 lần: rộng ×4, cao ×4, giữ tỷ lệ, PNG 300 DPI">📐 Xuất cố định 4× · 300 DPI</span>
+              <span class="rounded-full bg-indigo-100 px-2.5 py-1 font-semibold text-indigo-800" title="Design được phóng 4× bằng AI rồi đặt vừa khổ của nhà in đã chọn (MKP / Pressify 4500×5100, Burger 4200×4800): giữ tỷ lệ, căn giữa, Lanczos, PNG 300 DPI">📐 Xuất theo khổ nhà in · 300 DPI</span>
               <label class="flex items-center gap-1 font-semibold text-slate-700">🗂️ Loại file:
                 <select id="out-bg" class="rounded-lg border border-slate-300 bg-white px-2 py-1 font-normal">
                   <option value="transparent">Tách nền trong suốt (PNG RGBA)</option>
@@ -198,7 +209,27 @@
         <p id="cmp-summary" class="mt-1"></p>
         <p class="mt-2"><b>Chữ:</b> <span id="cmp-text"></span></p>
         <p class="mt-1"><b>Họa tiết, tỷ lệ, nền:</b> <span id="cmp-visual"></span></p>
+        <!-- Gemini QA khắt khe: điểm từng tiêu chí, lý do chặn PASS, lỗi + cách sửa, kiểm tra kỹ thuật -->
+        <div id="cmp-qa-detail" class="mt-2 hidden space-y-2 text-xs">
+          <div id="cmp-decision" class="rounded-lg px-2 py-1.5 font-semibold"></div>
+          <table class="w-full"><tbody id="cmp-criteria"></tbody></table>
+          <div id="cmp-blockers-box"><b>Lý do chưa đạt chuẩn in:</b><ul id="cmp-blockers" class="ml-4 list-disc text-red-700"></ul></div>
+          <div id="cmp-issues-box"><b>Lỗi Gemini chỉ ra (vị trí → cách sửa):</b><ul id="cmp-issues" class="ml-4 list-disc"></ul></div>
+          <div><b>Kiểm tra kỹ thuật (hệ thống tự đo):</b><ul id="cmp-checks" class="ml-4"></ul></div>
+        </div>
         <p id="cmp-previous" class="mt-2 text-slate-500"></p>
+        <details id="cmp-tailored-box" class="mt-3 rounded-lg border border-sky-200 bg-white p-3">
+          <summary class="cursor-pointer font-semibold text-sky-800">📝 Prompt riêng ChatGPT viết cho ảnh này (Prompt 2 · tailored_prompt) <span id="cmp-tailored-meta" class="font-normal text-slate-500"></span></summary>
+          <pre id="cmp-tailored" class="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-slate-50 p-2 text-xs text-slate-800"></pre>
+          <details id="cmp-spec-box" class="mt-2 hidden">
+            <summary class="cursor-pointer text-xs font-semibold text-slate-700">🔎 JSON đặc tả mockup (Chặng A)</summary>
+            <pre id="cmp-spec" class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-slate-50 p-2 text-xs text-slate-800"></pre>
+          </details>
+          <div class="mt-2 flex gap-2 text-xs">
+            <button id="cmp-tailored-copy" type="button" class="rounded border border-slate-300 px-2 py-1 hover:bg-slate-50">Sao chép</button>
+            <a id="cmp-tailored-all" target="_blank" rel="noopener" class="rounded border border-slate-300 px-2 py-1 hover:bg-slate-50">Xem mọi lượt (JSON)</a>
+          </div>
+        </details>
         <p id="cmp-meta" class="mt-2 text-xs text-slate-500"></p>
       </div>
       <div class="mt-3 flex flex-wrap gap-2">
@@ -290,7 +321,7 @@
       renderSelection();
       if (skipped.length) showResult(`Bỏ qua ${skipped.length} file: ${skipped.slice(0, 5).join(", ")}${skipped.length > 5 ? "…" : ""}`, "error");
       else hideResult();
-      // Dropped / picked → the batch starts right away (no extra click).
+      // Dropped / picked → uploaded right away; nothing is extracted until "Tách".
       if (batch.files.length && !$("batch-start").dataset.busy) startBatch();
     }
     function renderSelection() {
@@ -301,7 +332,7 @@
       $("batch-selected-text").textContent = `${n} ảnh đã chọn · ${mb.toFixed(1)} MB`;
       $("batch-start").disabled = n === 0;
       $("batch-start").classList.toggle("hidden", n === 0 && !$("batch-start").dataset.busy);
-      $("batch-start").textContent = n ? `Bắt đầu tách Design (${n} ảnh)` : "Bắt đầu";
+      $("batch-start").textContent = n ? `Tải ${n} ảnh lên` : "Tải ảnh lên";
     }
 
     // ---- chọn Design → Photoshop ----
@@ -388,7 +419,121 @@
     const out = { scale: 4, engine: "ai", ready: false, lastError: null };
     const designUrl = (jobId, bg) => `/api/design-jobs/${jobId}/photoshop-png?bg=${bg}`;
     const x4Size = (job) => job && job.upscale ? `${job.upscale.width} × ${job.upscale.height} px` :
+      job && job.print ? `${job.print.width} × ${job.print.height} px` :
       job && job.cutout && job.cutout.final ? `${job.cutout.final.width * 4} × ${job.cutout.final.height * 4} px` : "";
+
+    // ---- 🖨️ Nhà in + vùng in (core/print_providers.py on the server) ----
+    const prints = { providers: [], defaultProvider: "MKP", defaultArea: "front" };
+    const providerOf = (id) => prints.providers.find((p) => p.id === id);
+    const areaOf = (pid, aid) => ((providerOf(pid) || {}).areas || []).find((a) => a.id === aid);
+    const printLabel = (pr) => {
+      if (!pr) return "4× (Design cũ, chưa chọn nhà in)";
+      const area = areaOf(pr.provider, pr.area);
+      return `${pr.provider} · ${area ? area.label : pr.area} · ${pr.width} × ${pr.height} px`;
+    };
+    function fillProviders(select, value) {
+      select.innerHTML = prints.providers.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
+      select.value = value || prints.defaultProvider;
+    }
+    function fillAreas(select, providerId, value) {
+      const areas = (providerOf(providerId) || {}).areas || [];
+      select.innerHTML = areas.map((a) => `<option value="${a.id}">${a.label} — ${a.width}×${a.height}</option>`).join("");
+      select.value = areas.some((a) => a.id === value) ? value : (areas[0] || {}).id || "";
+    }
+    function bulkPrint() {
+      return { provider: $("print-all-provider").value, area: $("print-all-area").value, promptMode: $("print-all-mode").value };
+    }
+
+    // ---- 🧠 Chế độ Prompt (core/prompt_modes.py on the server) ----
+    const modes = { modes: [], defaultMode: "prompt_1" };
+    const modeOf = (id) => modes.modes.find((m) => m.id === id);
+    const modeShort = (id) => ((modeOf(id) || {}).label || id || "").replace(/\s*\(.*$/, "");
+    function fillModes(select, value) {
+      select.innerHTML = modes.modes.map((m) => `<option value="${m.id}" title="${m.description}">${m.label}</option>`).join("");
+      select.value = modeOf(value) ? value : modes.defaultMode;
+    }
+    async function loadPromptModes() {
+      try { Object.assign(modes, await (await fetch("/api/prompt-modes")).json()); } catch (_) { return; }
+      const saved = JSON.parse(localStorage.getItem("podPrint") || "{}");
+      fillModes($("print-all-mode"), saved.promptMode);
+      for (const card of batch.cards) renderCard(card);
+    }
+    $("print-all-mode").addEventListener("change", () => rememberBulkPrint());
+    function renderBulkPrint() {
+      const a = areaOf($("print-all-provider").value, $("print-all-area").value);
+      $("print-all-size").textContent = a ? `→ ${a.width} × ${a.height} px` : "";
+    }
+    async function loadPrintProviders() {
+      try { Object.assign(prints, await (await fetch("/api/print-providers")).json()); } catch (_) { return; }
+      const saved = JSON.parse(localStorage.getItem("podPrint") || "{}");
+      fillProviders($("print-all-provider"), providerOf(saved.provider) ? saved.provider : prints.defaultProvider);
+      fillAreas($("print-all-area"), $("print-all-provider").value, saved.area || prints.defaultArea);
+      renderBulkPrint();
+      for (const card of batch.cards) renderCard(card);
+    }
+    function rememberBulkPrint() {
+      localStorage.setItem("podPrint", JSON.stringify(bulkPrint()));
+      renderBulkPrint();
+    }
+    $("print-all-provider").addEventListener("change", () => {
+      fillAreas($("print-all-area"), $("print-all-provider").value, $("print-all-area").value);
+      rememberBulkPrint();
+    });
+    $("print-all-area").addEventListener("change", rememberBulkPrint);
+    $("print-apply-all").addEventListener("click", async () => {
+      if (!batch.id) return;
+      const res = await fetch(`/api/batches/${batch.id}/print`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bulkPrint()),
+      });
+      const data = await res.json();
+      if (!res.ok) return showResult((data.error && data.error.message) || "Không áp dụng được.", "error");
+      showResult(`🖨️ Đã đặt ${printLabel(Object.assign({}, bulkPrint(), areaOf(bulkPrint().provider, bulkPrint().area)))} · ${modeShort(bulkPrint().promptMode)} cho ${data.updated} Design.`, "success");
+      pollNow();
+    });
+    async function setCardPrint(card, config) {
+      if (!card.job) return;
+      const res = await fetch(`/api/design-jobs/${card.job.jobId}/print`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(config),
+      });
+      const data = await res.json();
+      if (!res.ok) { showResult((data.error && data.error.message) || "Không đổi được nhà in.", "error"); return; }
+      card.job = Object.assign(data, { upscale: card.job.upscale && Object.assign({}, card.job.upscale,
+        { width: data.print.width, height: data.print.height }) });
+      renderCard(card);
+      renderStartAll();
+    }
+    // ▶ Tách: only now does a design go to the ChatGPT queue.
+    const isDraft = (c) => c.job && c.job.status === "DRAFT";
+    async function startCards(cards) {
+      const ids = cards.filter(isDraft).map((c) => c.job.jobId);
+      if (!ids.length || !batch.id) return;
+      for (const c of cards) c.starting = true;
+      renderStartAll();
+      try {
+        const res = await fetch(`/api/batches/${batch.id}/start`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobIds: ids }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+        for (const c of cards) if (data.jobIds.includes(c.job.jobId)) c.job.status = "PENDING";
+        wakeWorkers();
+        showResult(`▶ Đã đưa ${data.started} Design vào hàng đợi tách.`, "success");
+      } catch (err) {
+        showResult("Không bắt đầu tách được: " + err.message, "error");
+      } finally {
+        for (const c of cards) c.starting = false;
+        for (const c of cards) renderCard(c);
+        renderStartAll();
+        pollNow();
+      }
+    }
+    function renderStartAll() {
+      const n = batch.cards.filter((c) => isDraft(c) && !c.starting).length;
+      const uploading = batch.cards.some((c) => !c.job && !c.uploadError);
+      $("start-all").disabled = !n;
+      $("start-all").textContent = n ? `▶ Tách tất cả (${n} Design đã cấu hình)` + (uploading ? " — đang tải ảnh lên…" : "") : "▶ Tách tất cả";
+    }
+    $("start-all").addEventListener("click", () => startCards(batch.cards));
     function renderOutSummary() {
       const ai = out.engine === "ai";
       $("out-summary").textContent = !ai ? "Phóng 4× bằng Lanczos (POD_UPSCALE_ENGINE=lanczos)"
@@ -430,12 +575,20 @@
               <input type="checkbox" class="pick-box h-4 w-4 accent-violet-600" /> <span class="pick-text">Chọn Design</span>
             </label>
             <p class="name mt-1.5 truncate font-medium" title=""></p>
+            <div class="print-cfg mt-1 flex flex-wrap items-center gap-1">
+              <select class="p-provider rounded border border-slate-300 bg-white px-1.5 py-0.5" title="Nhà in"></select>
+              <select class="p-area min-w-0 flex-1 rounded border border-slate-300 bg-white px-1.5 py-0.5" title="Vùng in"></select>
+              <button type="button" class="p-start hidden rounded bg-emerald-600 px-2 py-0.5 font-semibold text-white hover:bg-emerald-700 disabled:bg-slate-300">▶ Tách</button>
+              <select class="p-mode w-full rounded border border-slate-300 bg-white px-1.5 py-0.5 disabled:bg-slate-100 disabled:text-slate-500" title="Chế độ Prompt"></select>
+            </div>
             <p class="st text-slate-500"></p>
             <div class="mt-1 flex flex-wrap items-center gap-1">
               <button type="button" class="qa hidden truncate rounded px-2 py-0.5 text-left font-semibold" title="Xem so sánh song song"></button>
               <a class="dl hidden rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-700" title="PNG 32-bit trong suốt (RGBA), 300 DPI, phóng 4×">PNG trong suốt</a>
               <a class="dlw hidden rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-50" title="Design trên nền trắng tinh #FFFFFF (PNG, không kênh alpha), 300 DPI, phóng 4×">Nền trắng</a>
               <button type="button" class="retry hidden rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700">Chạy lại</button>
+              <button type="button" class="requeue hidden rounded bg-orange-600 px-2 py-0.5 font-medium text-white hover:bg-orange-700" title="Đưa Design về hàng đợi để tab ChatGPT khác làm lại (ảnh muộn của tab cũ vẫn được nhận)">↻ Giao lại</button>
+              <button type="button" class="refetch hidden rounded bg-sky-600 px-2 py-0.5 font-medium text-white hover:bg-sky-700" title="ChatGPT đã vẽ xong nhưng ảnh chưa về Web? Đọc lại ảnh trực tiếp từ đoạn chat ChatGPT của Design này (không tạo ảnh mới, không tốn lượt)">📥 Lấy lại ảnh</button>
             </div>
           </div>
         </div>`;
@@ -443,8 +596,19 @@
       const title = el.querySelector(".name");
       title.textContent = `#${index + 1} ${name}`;
       title.title = name;
-      const card = { el, index, name, job: null, file: null, uploadError: null };
+      const card = { el, index, name, job: null, file: null, uploadError: null, starting: false };
       el.querySelector(".retry").addEventListener("click", () => retryCard(card));
+      el.querySelector(".requeue").addEventListener("click", () => requeueCard(card));
+      el.querySelector(".refetch").addEventListener("click", () => refetchCard(card));
+      const pSel = el.querySelector(".p-provider"), aSel = el.querySelector(".p-area");
+      pSel.addEventListener("change", () => {
+        fillAreas(aSel, pSel.value, aSel.value);
+        setCardPrint(card, { provider: pSel.value, area: aSel.value });
+      });
+      aSel.addEventListener("change", () => setCardPrint(card, { provider: pSel.value, area: aSel.value }));
+      const mSel = el.querySelector(".p-mode");
+      mSel.addEventListener("change", () => setCardPrint(card, { promptMode: mSel.value }));
+      el.querySelector(".p-start").addEventListener("click", () => startCards([card]));
       el.querySelector(".pick-box").addEventListener("click", (e) => {
         if (!card.job) return;
         const on = e.target.checked;
@@ -474,22 +638,73 @@
       if (card.uploadError) return ["Lỗi tải lên: " + card.uploadError, "text-red-600", true];
       if (!job) return ["Đang tải lên...", "text-slate-500", false];
       const cut = job.cutout || {};
+      if (job.status === "DRAFT" && job.pausedAt) {
+        return [`⏸ Tạm dừng (${job.lastError || "đã tạo lô mới"}) — bấm ▶ Tách để chạy lại`, "text-amber-700", false];
+      }
+      if (job.status === "DRAFT") {
+        return [card.starting ? "Đang đưa vào hàng đợi…" : `🕓 Chờ cấu hình / Sẵn sàng tách → ${printLabel(job.print)} · ${modeShort(job.promptMode || modes.defaultMode)}`, "text-sky-700", false];
+      }
       if (job.status === "PENDING") {
         const again = job.retries ? ` · chạy lại lần ${job.retries}` :
           job.qaRegenerations ? ` · lượt ${job.run || job.qaRegenerations + 1}/3: QA chưa đạt → tách lại` : "";
-        return [`Đang chờ${again}`, "text-slate-500", false];
+        const before = job.lastError && job.retries ? ` (lần trước: ${job.lastError})` : "";
+        const place = job.queuePosition ? ` · thứ ${job.queuePosition}/${job.queueTotal} trong hàng đợi` : "";
+        return [`⏳ Đang tách · chờ ChatGPT nhận${place}${again}${refetchNote(job)}${before}`, "text-slate-600", false];
       }
       if (job.status === "PROCESSING") {
         const secs = job.startedAt ? Math.round((Date.now() - Date.parse(job.startedAt)) / 1000) : 0;
-        return [`ChatGPT đang tách Design… ${secs}s`, "text-indigo-700", false];
+        const tp = job.tailoredPrompt;
+        const haveTailored = tp && job.startedAt && Date.parse(tp.at) >= Date.parse(job.startedAt);
+        const step = !job.twoStage ? "Prompt 1 · ChatGPT vẽ lại Design"
+          : haveTailored ? "Prompt 2 · Chặng B: tạo Design theo prompt riêng" : "Prompt 2 · Chặng A: phân tích mockup → JSON → prompt riêng";
+        // Extension ≥ 3.3 reports the real step every 2 s (job.stage / stageSeenAt).
+        const st = job.stage && job.stage.source !== "server" ? job.stage : null;
+        const inStage = st ? Math.round((Date.now() - Date.parse(st.since)) / 1000) : secs;
+        const silent = job.stageSeenAt ? Math.round((Date.now() - Date.parse(job.stageSeenAt)) / 1000) : null;
+        const where = st ? ` · ${st.name} ${inStage}s` : "";
+        if (stuck(job)) {
+          const why = silent !== null && silent > STALE_REPORT_S ? `extension ngừng báo tiến độ ${silent}s`
+            : `đứng ở một bước ${inStage}s`;
+          return [`⚠️ Có thể bị kẹt (${why}) · ${step}${where} · tổng ${secs}s — bấm "Giao lại" hoặc chờ tự giao lại`,
+            "text-orange-700", false];
+        }
+        return [`⏳ Đang tách · ${step}${where} · tổng ${secs}s${refetchNote(job)}`, "text-indigo-700", false];
       }
-      if (job.status === "FAILED") return ["Lỗi: " + (job.error || "không rõ"), "text-red-600", true];
-      if (cut.status === "RUNNING") return ["Đang tách nền...", "text-amber-700", false];
+      if (job.status === "FAILED") return ["Lỗi: " + (job.error || "không rõ") + refetchNote(job), "text-red-600", true];
+      if (cut.status === "RUNNING") return ["⏳ Đang tách · tách nền + hậu kỳ…", "text-amber-700", false];
       if (cut.status === "FAILED") return ["Lỗi tách nền: " + (cut.error || ""), "text-red-600", true];
       const f = cut.final || {};
       const up = job.upscale || {};
       const prep = out.engine === "ai" ? (up.ready ? " · ⚡ 4× AI sẵn sàng" : " · ⏳ đang upscale 4×…") : "";
-      return [`✓ Xuất 4×: ${x4Size(job)}${prep}`, "text-emerald-700", false];
+      const where = job.print ? `${job.print.provider} ${(areaOf(job.print.provider, job.print.area) || {}).label || job.print.area}` : "4×";
+      return [`✓ Hoàn tất · Xuất ${where}: ${x4Size(job)}${prep}`, "text-emerald-700", false];
+    }
+
+    // "📥 Lấy lại ảnh": offered once ChatGPT ran this design in a known chat
+    // and no image came back (failed, sent back to the queue, or waiting long).
+    function refetchNote(job) {
+      const r = job.refetch;
+      if (!r || job.status === "COMPLETED") return "";
+      if (r.status === "requested" || r.status === "running") return " · 📥 đang lấy lại ảnh từ ChatGPT…";
+      if (r.status === "failed") return ` · 📥 lấy lại ảnh không được: ${r.error || "?"}`;
+      return "";
+    }
+    function canRefetch(job) {
+      if (!job || job.status === "COMPLETED" || !(job.conversations || []).length) return false;
+      if (job.refetch && (job.refetch.status === "requested" || job.refetch.status === "running")) return false;
+      if (job.status === "FAILED" || (job.status === "PENDING" && job.lastError)) return true;
+      if (job.status !== "PROCESSING") return false;
+      const st = job.stage || {};
+      const inStage = st.since ? (Date.now() - Date.parse(st.since)) / 1000 : 0;
+      return stuck(job) || /Chưa thấy ảnh|Chưa tự lấy/.test(st.name || "") || (/chờ ảnh|chờ kết quả/i.test(st.name || "") && inStage > 90);
+    }
+    async function refetchCard(card) {
+      const res = await fetch(`/api/design-jobs/${card.job.jobId}/refetch`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok) {
+        card.job = data; renderCard(card); ensureBatchPoll(); wakeWorkers();
+        showResult("📥 Đang đọc lại ảnh từ đoạn chat ChatGPT của Design này…", "success");
+      } else showResult((data.error && data.error.message) || "Không lấy lại được ảnh.", "error");
     }
 
     function renderCard(card) {
@@ -499,6 +714,35 @@
       st.title = (card.job && (card.job.error || card.job.lastError)) || "";
       st.className = `st mt-0.5 ${color}`;
       card.el.querySelector(".retry").classList.toggle("hidden", !canRetry);
+      card.el.querySelector(".requeue").classList.toggle("hidden", !(card.job && card.job.status === "PROCESSING" && stuck(card.job)));
+      card.el.querySelector(".refetch").classList.toggle("hidden", !canRefetch(card.job));
+      const cfg = card.el.querySelector(".print-cfg");
+      cfg.classList.toggle("hidden", !card.job || !prints.providers.length);
+      if (card.job && prints.providers.length) {
+        const pr = card.job.print || { provider: prints.defaultProvider, area: prints.defaultArea };
+        const pSel = cfg.querySelector(".p-provider"), aSel = cfg.querySelector(".p-area");
+        if (document.activeElement !== pSel && document.activeElement !== aSel) {
+          if (pSel.options.length !== prints.providers.length) fillProviders(pSel, pr.provider);
+          if (pSel.value !== pr.provider || !aSel.options.length || aSel.dataset.provider !== pr.provider) {
+            pSel.value = pr.provider;
+            fillAreas(aSel, pr.provider, pr.area);
+            aSel.dataset.provider = pr.provider;
+          }
+          aSel.value = pr.area;
+        }
+        const mSel = cfg.querySelector(".p-mode");
+        mSel.classList.toggle("hidden", !modes.modes.length);
+        if (modes.modes.length && document.activeElement !== mSel) {
+          if (mSel.options.length !== modes.modes.length) fillModes(mSel, card.job.promptMode);
+          mSel.value = modeOf(card.job.promptMode) ? card.job.promptMode : modes.defaultMode;
+        }
+        // Read when ChatGPT takes the design: changeable before Tách, or before a manual redo.
+        mSel.disabled = !["DRAFT", "FAILED", "COMPLETED"].includes(card.job.status);
+        mSel.title = mSel.disabled ? "Đang tách: đổi chế độ prompt sau khi xong" : "Chế độ Prompt — dùng khi bấm Tách / Chạy lại";
+        const start = cfg.querySelector(".p-start");
+        start.classList.toggle("hidden", card.job.status !== "DRAFT");
+        start.disabled = card.starting;
+      }
       const final = card.job && card.job.cutout && card.job.cutout.status === "DONE" && card.job.cutout.final;
       const out = card.el.querySelector(".out");
       const link = card.el.querySelector(".out-link");
@@ -534,6 +778,37 @@
     }
 
     // 🟢 Đạt (> 90, i.e. 91–100) | 🟡 Chưa đạt (75–90) | 🔴 Không đạt (< 75). Only Đạt passes.
+    const CRITERIA_VI = { text_accuracy: "Chữ, số, ký hiệu", layout_proportion: "Bố cục & tỷ lệ",
+      colour_tone_stroke: "Màu, sắc độ, độ dày nét", sharpness_edges: "Độ sắc nét & biên",
+      negative_space_background: "Lỗ trống / vùng âm & nền" };
+    const SEV_VI = { critical: "🔴 nghiêm trọng", major: "🟠 rõ", minor: "⚪ nhẹ" };
+    function li(text, cls = "") { const el = document.createElement("li"); el.textContent = text; if (cls) el.className = cls; return el; }
+    function renderQaDetail(job, r) {
+      const box = $("cmp-qa-detail");
+      box.classList.toggle("hidden", !(r && r.policy === "v2"));
+      if (!r || r.policy !== "v2") return;
+      const label = { PASS: "✅ ĐẠT CHUẨN IN — xuất file được", RETRY: "↻ CHƯA ĐẠT — ChatGPT sẽ tách lại theo danh sách sửa lỗi",
+        FAIL: "⚠️ KHÔNG ĐẠT sau mọi lượt — không khuyến nghị in, cần kiểm tra tay" }[r.decision] || r.decision;
+      $("cmp-decision").textContent = `${label} · điểm ${r.score}` +
+        (r.weightedScore !== null && r.weightedScore !== undefined ? ` (Gemini ${r.geminiScore}, theo trọng số ${r.weightedScore})` : "");
+      $("cmp-decision").className = "rounded-lg px-2 py-1.5 font-semibold " +
+        (r.decision === "PASS" ? "bg-emerald-50 text-emerald-800" : r.decision === "FAIL" ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-800");
+      $("cmp-criteria").innerHTML = "";
+      for (const [id, c] of Object.entries(r.criteria || {})) {
+        const tr = document.createElement("tr");
+        for (const [text, cls] of [[CRITERIA_VI[id] || id, "pr-2 text-slate-600"], [String(c.score), `pr-2 font-semibold ${c.score >= (id === "text_accuracy" ? 95 : 85) ? "text-emerald-700" : "text-red-700"}`], [c.note || "", "text-slate-700"]]) {
+          const td = document.createElement("td"); td.textContent = text; td.className = cls; tr.appendChild(td);
+        }
+        $("cmp-criteria").appendChild(tr);
+      }
+      $("cmp-blockers").replaceChildren(...(r.blockers || []).map((b) => li(b)));
+      $("cmp-blockers-box").classList.toggle("hidden", !(r.blockers || []).length);
+      $("cmp-issues").replaceChildren(...(r.issues || []).map((i) =>
+        li(`${SEV_VI[i.severity] || i.severity} · ${i.where || CRITERIA_VI[i.criterion] || i.criterion}: ${i.problem}` + (i.fix ? ` → ${i.fix}` : ""))));
+      $("cmp-issues-box").classList.toggle("hidden", !(r.issues || []).length);
+      $("cmp-checks").replaceChildren(...(r.checks || []).map((c) =>
+        li(`${c.ok ? "✅" : c.severity === "critical" ? "❌" : "⚠️"} ${c.label}: ${c.message}`, c.ok ? "text-slate-600" : c.severity === "critical" ? "text-red-700" : "text-amber-700")));
+    }
     function qaBadge(job) {
       const qa = job && job.qa;
       if (!qa || !(job.cutout && job.cutout.status === "DONE")) return ["", ""];
@@ -544,7 +819,8 @@
       const r = qa.result;
       const sc = r.estimated ? `≈${r.score}` : r.score; // ≈: estimated from a prose verdict
       const run = job.run || 1;
-      if (r.verdict === "PASS") return [`🟢 Đạt ${sc}` + (run > 1 ? ` · lượt ${run}/3` : ""), "bg-emerald-100 text-emerald-800"];
+      if (r.verdict === "PASS") return [`🟢 Đạt chuẩn in ${sc}` + (run > 1 ? ` · lượt ${run}/3` : ""), "bg-emerald-100 text-emerald-800"];
+      if (r.decision === "FAIL") return [`⚠️ Không đạt ${sc} · không khuyến nghị in`, "bg-red-100 text-red-700"];
       const tail = job.runsExhausted ? " · dừng sau 3/3 lượt" : run > 1 ? ` · lượt ${run}/3` : "";
       if (r.verdict === "WARN") return [`🟡 Chưa đạt ${sc}${tail}`, "bg-amber-100 text-amber-800"];
       return [`🔴 Không đạt ${sc}${tail}`, "bg-red-100 text-red-700"];
@@ -590,7 +866,22 @@
       $("cmp-summary").textContent = r ? r.summaryVi || "(Gemini không ghi tóm tắt)" :
         job.qa && job.qa.status === "QA_ERROR" ? "Không chấm được: " + (job.qa.error || "") : "Gemini chưa chấm ảnh này.";
       $("cmp-text").textContent = r ? r.textNote || "—" : "—";
+      const tp = job.tailoredPrompt;
+      $("cmp-tailored").textContent = tp ? tp.text : `Chưa có: Design này tách bằng ${modeShort(job.promptMode || modes.defaultMode)}` +
+        " (Prompt 1 gửi 1 tin nhắn với prompt chung; Prompt 2 cần extension ≥ 3.2.0 và không đặt prompt tuỳ chỉnh trong popup).";
+      $("cmp-tailored-meta").textContent = tp ? `· ${modeShort(tp.mode)}, lượt ${tp.run}, ${tp.text.length} ký tự, ${new Date(tp.at).toLocaleString("vi-VN")}` : "";
+      const specKey = tp && tp.hasSpec ? `${job.jobId}|${tp.at}` : "";
+      $("cmp-spec-box").classList.toggle("hidden", !specKey);
+      if (specKey && compare.specKey !== specKey) {
+        compare.specKey = specKey;
+        $("cmp-spec").textContent = "Đang tải…";
+        fetch(`/api/design-jobs/${job.jobId}/tailored-prompt`).then((r) => r.json()).then((d) => {
+          if (compare.specKey === specKey) $("cmp-spec").textContent = JSON.stringify((d.current || {}).spec, null, 2);
+        }).catch(() => { $("cmp-spec").textContent = "Không tải được."; });
+      }
+      $("cmp-tailored-all").href = `/api/design-jobs/${job.jobId}/tailored-prompt`;
       $("cmp-visual").textContent = r ? r.visualNote || "—" : "—";
+      renderQaDetail(job, r);
       $("cmp-meta").textContent = final ? `Tách nền ${final.width}×${final.height} px → file tải về 4×: ${x4Size(job)} · 300 DPI` +
         (r ? ` · Gemini: ${r.geminiStatus || "?"} ${r.score}/100` : "") : "";
       $("cmp-download").href = final ? designUrl(job.jobId, "transparent") : "#"; // RGBA, 300 DPI
@@ -604,6 +895,23 @@
       $("cmp-requeue").disabled = !(job.qa && ["QA_DONE", "QA_ERROR"].includes(job.qa.status));
     }
 
+    // A ChatGPT step that should have ended: the step limits of the extension
+    // (≈ 135 s for the image + 20 s for ⚡, 120 s for Prompt 2 stage A) plus margin.
+    const STUCK_STAGE_S = 180, STUCK_TOTAL_S = 300, STALE_REPORT_S = 20;
+    function stuck(job) {
+      if (!job || job.status !== "PROCESSING" || !job.startedAt) return false;
+      const now = Date.now();
+      if (now - Date.parse(job.startedAt) > STUCK_TOTAL_S * 1000) return true;
+      if (job.stageSeenAt && now - Date.parse(job.stageSeenAt) > STALE_REPORT_S * 1000) return true;
+      const st = job.stage;
+      return !!(st && st.source !== "server" && now - Date.parse(st.since) > STUCK_STAGE_S * 1000);
+    }
+    async function requeueCard(card) {
+      const res = await fetch(`/api/design-jobs/${card.job.jobId}/requeue`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok) { card.job = data; renderCard(card); ensureBatchPoll(); wakeWorkers(); showResult("↻ Đã giao lại Design cho ChatGPT.", "success"); }
+      else showResult((data.error && data.error.message) || "Không giao lại được.", "error");
+    }
     async function retryCard(card) {
       if (card.uploadError) {
         card.uploadError = null;
@@ -672,6 +980,32 @@
     $("pick-none").addEventListener("click", () => { picked.clear(); lastPicked = null; renderPick(); });
     $("pick-quick").addEventListener("click", quickDownload);
 
+    // fetch + JSON with a readable error: no server (network), a non-JSON
+    // reply (proxy / crash page), or the API's own {error: {code, message}}.
+    async function apiJson(url, options = {}) {
+      let res;
+      try {
+        res = await fetch(url, options);
+      } catch (err) {
+        throw new Error(`Không kết nối được server POD tại ${location.origin} — server chưa chạy, đang khởi động lại ` +
+          `hoặc sai cổng. Chạy ./scripts/start_studio.sh (hoặc restart_studio.sh) rồi thử lại. [${err.message}]`);
+      }
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (_) { /* not JSON */ }
+      if (!res.ok) {
+        const e = data && data.error;
+        if (e) {
+          const detail = e.detail ? ` · chi tiết: ${JSON.stringify(e.detail).slice(0, 200)}` : "";
+          throw new Error(`${e.message || "Lỗi từ server"} [${e.code || "error"} · HTTP ${res.status}]${detail}`);
+        }
+        if (data && data.detail) throw new Error(`Dữ liệu gửi lên không hợp lệ [HTTP ${res.status}]: ${JSON.stringify(data.detail).slice(0, 300)}`);
+        throw new Error(`Server trả lỗi HTTP ${res.status} ${res.statusText}${text ? `: ${text.slice(0, 160)}` : ""}`);
+      }
+      if (data === null) throw new Error(`Server trả về dữ liệu không phải JSON (HTTP ${res.status}) cho ${url}`);
+      return data;
+    }
+
     async function startBatch() {
       const files = batch.files.slice();
       if (!files.length) return;
@@ -682,18 +1016,28 @@
       hideResult();
       let created;
       try {
-        const res = await fetch("/api/batches", {
+        created = await apiJson("/api/batches", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ total: files.length, options: batchOptions() }),
         });
-        created = await res.json();
-        if (!res.ok) throw new Error((created.error && created.error.message) || "Lỗi tạo lô");
       } catch (err) {
         showResult("Không tạo được lô: " + err.message, "error");
         delete btn.dataset.busy;
         renderSelection();
         return;
+      }
+      // The new batch runs alone: designs of older batches still waiting /
+      // running are paused (▶ Tách starts one again), their QA set aside, and
+      // tabs still on them are freed — no old photo runs in this session.
+      let isolated = null;
+      try {
+        isolated = await apiJson("/api/queue/isolate", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keepBatchId: created.batchId, reason: "Đã tạo lô mới" }),
+        });
+      } catch (err) {
+        console.warn("isolate:", err.message);
       }
       stopBatchPoll();
       batch.id = created.batchId;
@@ -725,13 +1069,16 @@
           uploaded++;
           btn.textContent = `Đang tải ảnh lên (${uploaded}/${files.length})...`;
         }));
-        wakeWorkers(); // the first images can start while the rest upload
       }
       delete btn.dataset.busy;
       renderSelection();
       const failed = batch.cards.filter((c) => c.uploadError).length;
       if (failed) showResult(`${failed} ảnh tải lên lỗi — bấm "Chạy lại" trên ảnh đó.`, "error");
-      else hideResult();
+      else showResult((isolated && (isolated.paused || isolated.qaPaused)
+        ? `⏸ Đã tạm dừng ${isolated.paused} ảnh + ${isolated.qaPaused} cặp QA của lô cũ (chỉ lô này chạy). ` : "") +
+        `📥 Đã tải ${files.length} ảnh lên. Chọn nhà in & vùng in (cho từng Design hoặc "Áp dụng cho tất cả"), ` +
+        `rồi bấm "▶ Tách" trên từng Design hoặc "▶ Tách tất cả".`, "info");
+      renderStartAll();
     }
 
     async function uploadOne(card) {
@@ -739,19 +1086,25 @@
       form.append("file", card.file);
       form.append("batch_id", batch.id);
       form.append("index", String(card.index));
+      const pr = bulkPrint(); // the "Nhà in & vùng in" chosen above: each card can change it afterwards
+      if (pr.provider) form.append("print_provider", pr.provider);
+      if (pr.area) form.append("print_area", pr.area);
+      if (pr.promptMode) form.append("prompt_mode", pr.promptMode);
       try {
-        const res = await fetch("/api/design-jobs", { method: "POST", body: form });
-        const job = await res.json();
-        if (!res.ok) throw new Error((job.error && job.error.message) || `HTTP ${res.status}`);
-        card.job = job;
+        card.job = await apiJson("/api/design-jobs", { method: "POST", body: form });
         card.file = null; // the server has it now: free the browser's memory
       } catch (err) {
         card.uploadError = err.message;
       }
       renderCard(card);
+      renderStartAll();
     }
 
     // ---- polling ----
+    function pollNow() {
+      stopBatchPoll();
+      ensureBatchPoll();
+    }
     function stopBatchPoll() {
       if (batch.poll) clearTimeout(batch.poll);
       batch.poll = null;
@@ -808,7 +1161,8 @@
       }
       const c = data.counts;
       const total = data.batch.total;
-      $("cnt-pending").textContent = c.PENDING + batch.cards.filter((k) => !k.job && !k.uploadError).length;
+      $("cnt-draft").textContent = (c.DRAFT || 0) + batch.cards.filter((k) => !k.job && !k.uploadError).length;
+      $("cnt-pending").textContent = c.PENDING;
       $("cnt-processing").textContent = c.PROCESSING;
       $("cnt-cutout").textContent = c.CUTOUT;
       $("cnt-done").textContent = c.COMPLETED;
@@ -829,6 +1183,7 @@
       $("qa-error-wrap").classList.toggle("hidden", !q.QA_ERROR);
       renderRun(data);
       renderPick();
+      renderStartAll();
       const qaWorkers = data.qaWorkers || [];
       $("batch-qa-workers").textContent = qaWorkers.length
         ? `· 🧪 ${qaWorkers.length} tab Gemini (${qaWorkers.filter((w) => w.jobId).length} đang chấm)`
@@ -929,6 +1284,10 @@
         btn.disabled = false;
       }
     });
+    $("cmp-tailored-copy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText($("cmp-tailored").textContent); showResult("Đã sao chép tailored_prompt.", "success"); }
+      catch (_) { showResult("Trình duyệt không cho sao chép — hãy bôi đen và Cmd + C.", "error"); }
+    });
     $("cmp-requeue").addEventListener("click", async () => {
       const card = compare.card;
       if (!card) return;
@@ -986,6 +1345,8 @@
 
     // Follow the last batch at once.
     loadOutputSettings();
+    loadPrintProviders();
+    loadPromptModes();
     restoreBatch();
   </script>
 </body>

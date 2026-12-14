@@ -19,6 +19,7 @@ from pod_studio.core.config import Settings
 from pod_studio.core.errors import AppError
 from pod_studio.services.post_processor import (
     EROSION_MAX_PX,
+    KEY_NOISE_MAX_ALPHA,
     PostProcessOptions,
     PostProcessor,
 )
@@ -572,3 +573,175 @@ def test_corrupt_source_rejected(processor, tmp_path):
         processor.process(bad, tmp_path / "out.png", PostProcessOptions())
     assert excinfo.value.code == "invalid_image"
     assert excinfo.value.status_code == 400
+
+
+def test_edge_refine_never_moves_a_pixel_across_50_percent(processor, tmp_path):
+    """Anti-aliased 2-3 px diagonal strokes, stroke ends and narrow gaps:
+    smoothing may soften the contour but no stroke pixel (alpha >= 128) is
+    lost and no gap pixel is filled, so strokes cannot break into dashes."""
+    big = Image.new("L", (1280, 1280), 0)
+    d = ImageDraw.Draw(big)
+    for i, width in enumerate((8, 10, 12)):  # 2, 2.5, 3 px after the 4x downsample
+        d.line([(80 + i * 300, 80), (300 + i * 300, 1180)], fill=255, width=width)
+    d.line([(100, 1220), (1200, 1180)], fill=255, width=9)
+    alpha = big.resize((320, 320), Image.LANCZOS)
+    img = Image.new("RGBA", alpha.size, (200, 30, 30, 0))
+    img.putalpha(alpha)
+    _, out = run_processor(processor, img, tmp_path, PostProcessOptions(auto_crop=False))
+    before = np.asarray(alpha) >= 128
+    after = np.asarray(Image.open(out))[..., 3] >= 128
+    assert (before == after).all()
+
+
+# ---------------------------------------------------------------------------
+# Key-aware edge cleanup (chroma cutouts: matte_key)
+# ---------------------------------------------------------------------------
+KEY = (255, 0, 255)
+PALETTE = [
+    (30, 30, 40),     # dark outline
+    (250, 200, 40),   # yellow fill
+    (220, 30, 30),    # red
+    (30, 60, 200),    # blue (red|blue max-filter → invented magenta)
+    (245, 230, 200),  # cream hairline
+]
+
+
+def _chroma_drawing(path: Path, scale: int = 4) -> None:
+    """A design as ChatGPT draws it: anti-aliased shapes on a flat #FF00FF key."""
+    w, h = 320, 240
+    big = Image.new("RGB", (w * scale, h * scale), KEY)
+    d = ImageDraw.Draw(big)
+    s = scale
+    # light fill with a dark outline (light-on-dark rim) and a hole in it
+    d.ellipse([20 * s, 20 * s, 130 * s, 130 * s], fill=PALETTE[1], outline=PALETTE[0], width=3 * s)
+    d.ellipse([60 * s, 60 * s, 90 * s, 90 * s], fill=KEY, outline=PALETTE[0], width=2 * s)
+    # two colours touching
+    d.rectangle([160 * s, 20 * s, 220 * s, 100 * s], fill=PALETTE[2])
+    d.rectangle([220 * s, 20 * s, 290 * s, 100 * s], fill=PALETTE[3])
+    # thin ornament: 1.5 px and 2 px cream hairlines + small "O"-shaped rings
+    d.line([(20 * s, 170 * s), (300 * s, 150 * s)], fill=PALETTE[4], width=int(1.5 * s))
+    d.line([(20 * s, 200 * s), (300 * s, 185 * s)], fill=PALETTE[4], width=2 * s)
+    for i in range(5):
+        x = 170 + i * 26
+        d.ellipse([x * s, 120 * s, (x + 14) * s, 140 * s], outline=PALETTE[4], width=2 * s)
+    big.resize((w, h), Image.Resampling.BOX).save(path)
+
+
+@pytest.fixture(scope="module")
+def chroma_cutout(tmp_path_factory):
+    from pod_studio.services.chroma_cutout import remove_chroma_background
+
+    folder = tmp_path_factory.mktemp("chroma")
+    drawn, cut = folder / "drawn.png", folder / "cut.png"
+    _chroma_drawing(drawn)
+    info = remove_chroma_background(drawn, cut)
+    assert info.chroma_key is not None
+    return np.asarray(Image.open(cut).convert("RGBA")).copy(), info.chroma_key
+
+
+def _run(processor, rgba, **kw):
+    out, result = processor.process_image(
+        Image.fromarray(rgba.copy()), PostProcessOptions(auto_crop=False, **kw)
+    )
+    return np.asarray(out.convert("RGBA")), result
+
+
+def _off_palette(rgb: np.ndarray) -> np.ndarray:
+    """Distance of each colour to the nearest palette colour or blend of two."""
+    cols = np.array(PALETTE, np.float32)
+    best = np.full(rgb.shape[0], np.inf, np.float32)
+    for i in range(len(cols)):
+        for j in range(i, len(cols)):
+            a, b = cols[i], cols[j]
+            d = b - a
+            t = np.clip(((rgb - a) @ d) / max(float(d @ d), 1.0), 0, 1)
+            best = np.minimum(best, np.linalg.norm(rgb - (a + t[:, None] * d), axis=1))
+    return best
+
+
+def _rim(rgba: np.ndarray) -> np.ndarray:
+    import cv2
+
+    clear = (rgba[..., 3] < 128).astype(np.uint8)
+    near = cv2.dilate(clear, np.ones((7, 7), np.uint8)) > 0
+    return near & (rgba[..., 3] >= 24)
+
+
+def test_key_cleanup_invents_no_colours_and_no_key_tint(processor, chroma_cutout):
+    cut, key = chroma_cutout
+    new, result = _run(processor, cut, matte_key=key)
+    legacy, _ = _run(processor, cut)
+    assert result.edge_mode == "key_unmatte"
+    assert result.edge_refined is False and result.edge_cleanup["unmatted_px"] > 0
+
+    rim_new = _rim(new)
+    off_new = _off_palette(new[rim_new][:, :3].astype(np.float32))
+    off_legacy = _off_palette(legacy[_rim(legacy)][:, :3].astype(np.float32))
+    # no specks of colours that are not in the design along the edges
+    assert (off_new > 40).mean() < 0.0005
+    assert (off_new > 40).mean() <= (off_legacy > 40).mean()
+    # and no magenta/key halo
+    rgb = new[rim_new][:, :3].astype(np.int16)
+    tint = np.minimum(rgb[:, 0], rgb[:, 2]) - rgb[:, 1]
+    assert (tint > 0.25 * 255).mean() < 0.0005
+
+
+def test_key_cleanup_keeps_alpha_holes_and_hairlines(processor, chroma_cutout):
+    cut, key = chroma_cutout
+    new, _ = _run(processor, cut, matte_key=key)
+    # Alpha of the design is exactly the unmixed one: soft rims stay soft
+    # (no on/off flicker), hairlines do not fade, holes stay open.
+    visible = cut[..., 3] >= KEY_NOISE_MAX_ALPHA
+    assert np.array_equal(new[..., 3][visible], cut[..., 3][visible])
+    assert new[75, 75, 3] == 0  # hole in the big ring
+    for i in range(5):  # holes of the small "O" rings
+        assert new[130, 170 + i * 26 + 7, 3] == 0
+    # the 1.5 px and 2 px hairlines keep their full coverage
+    for y0, y1 in ((150, 175), (180, 205)):
+        band = (slice(y0, y1), slice(40, 280))
+        assert new[band][..., 3].astype(int).sum() == cut[band][..., 3].astype(int).sum()
+
+
+def test_key_cleanup_removes_spill_dust_and_ghost_specks_only(processor, chroma_cutout):
+    cut, key = chroma_cutout
+    noisy = cut.copy()
+    noisy[225, 20] = (0, 200, 0, 60)            # green spill speck (magenta key)
+    noisy[10:12, 300:302] = (240, 200, 60, 70)  # faint isolated 2x2 ghost
+    noisy[228:231, 300:303] = (30, 30, 40, 255)  # tiny but solid dot: real design
+    new, result = _run(processor, noisy, matte_key=key)
+    assert new[225, 20, 3] == 0
+    assert (new[10:12, 300:302, 3] == 0).all()
+    assert (new[228:231, 300:303, 3] == 255).all()
+    assert result.edge_cleanup["spill_px"] >= 1 and result.edge_cleanup["ghost_px"] >= 4
+
+
+def test_key_cleanup_bleeds_hidden_pixels_away_from_key(processor, chroma_cutout):
+    cut, key = chroma_cutout
+    new, _ = _run(processor, cut, matte_key=key)
+    hidden = new[..., 3] == 0
+    rgb = new[hidden][:, :3].astype(np.int16)
+    # an invisible pixel must never carry the key colour into a resize/upscale
+    assert (np.abs(rgb - np.array(KEY)).sum(axis=1) < 60).mean() < 0.001
+
+
+@pytest.mark.parametrize("size", [(4500, 5100), (4200, 4800)])
+def test_key_cleanup_keeps_provider_export_size(processor, chroma_cutout, tmp_path, size):
+    cut, key = chroma_cutout
+    src = tmp_path / "cut.png"
+    Image.fromarray(cut).save(src)
+    result = processor.process(
+        src, tmp_path / "out.png",
+        PostProcessOptions(matte_key=key, size_preset="custom", width=size[0], height=size[1]),
+    )
+    with Image.open(tmp_path / "out.png") as out:
+        assert out.size == size and out.mode == "RGBA"
+    assert result.edge_mode == "key_unmatte"
+
+
+def test_key_cleanup_option_validation_and_legacy_default(processor, chroma_cutout):
+    cut, _ = chroma_cutout
+    with pytest.raises(AppError) as err:
+        PostProcessOptions(matte_key="magenta").validated()
+    assert err.value.status_code == 422
+    _, result = _run(processor, cut)
+    assert result.edge_mode == "legacy" and result.edge_cleanup is None

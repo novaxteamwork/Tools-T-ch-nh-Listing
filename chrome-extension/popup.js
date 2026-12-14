@@ -22,6 +22,7 @@ async function loadSettings() {
   $("web-app-url").value = s.webAppUrl;
   $("qa-tab-count").value = clampQa(s.qaTabCount);
   $("auto-close").checked = !!s.autoCloseTabs;
+  $("qa-window").checked = s.qaSeparateWindow !== false;
   $("prompt").value = s.prompt;
 }
 
@@ -39,6 +40,7 @@ async function save() {
     tabCount,
     qaTabCount: clampQa($("qa-tab-count").value),
     autoCloseTabs: $("auto-close").checked,
+    qaSeparateWindow: $("qa-window").checked,
     prompt: $("prompt").value.trim(),
   });
   $("web-app-url").value = webAppUrl;

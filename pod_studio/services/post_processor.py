@@ -170,6 +170,173 @@ def _defringe_pass(rgba: np.ndarray, core: np.ndarray, radius: int) -> bool:
     return True
 
 
+# --- Key-aware edge cleanup (chroma cutouts) ---------------------------------
+# A chroma cutout knows the exact background colour K that every rim pixel
+# was mixed with (C = a*F + (1-a)*K). The generic max-filter defringe above
+# ignores that and invents colours (a channel-wise max of two neighbours), and
+# the alpha smoothing of edge_refine re-exposes hidden pixels that still hold
+# key-tinted RGB. The functions below clean the rim using K instead.
+KEY_UNMATTE_RADIUS = 3        # how far (px) to look for a clean source colour
+KEY_UNMATTE_SOURCE_ALPHA = 200  # a source colour must be (nearly) opaque
+KEY_UNMATTE_MAX_RESIDUAL = 36.0  # RGB distance: rim pixel must be a mix of K + source
+KEY_UNMATTE_PENALTY = 200.0   # prefer the least key-tinted source nearby …
+KEY_UNMATTE_DEAD_ZONE = 0.20  # … unless its tint is within 20% of the cleanest one
+KEY_NOISE_MAX_ALPHA = 128     # faint pixels …
+KEY_NOISE_CAST = 60           # … tinted towards the key's complement (spill noise) …
+KEY_NOISE_REACH = 1.5         # … and not touching the design (px from alpha >= 200)
+KEY_GHOST_MAX_PX = 12         # isolated faint islands (max alpha < 128) this small
+BLEED_SOURCE_ALPHA = 128
+
+
+def parse_key(value: str | None) -> tuple[int, int, int] | None:
+    """``#RRGGBB`` → (r, g, b); ``None`` for anything else."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("#")
+    if len(text) != 6:
+        return None
+    try:
+        return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+    except ValueError:
+        return None
+
+
+def _keyness(rgb: np.ndarray, key: tuple[int, int, int]) -> np.ndarray:
+    """How strongly each colour leans towards the key (high channels − low channels)."""
+    import numpy as np
+
+    high = [i for i in range(3) if key[i] > 128] or [int(np.argmax(key))]
+    low = [i for i in range(3) if i not in high] or [int(np.argmin(key))]
+    return rgb[..., high].min(-1) - rgb[..., low].max(-1)
+
+
+def _despeckle_key_noise(rgba: np.ndarray, key: tuple[int, int, int]) -> tuple[int, int]:
+    """Drop background noise the cutout let through: returns (spill px, ghost px).
+
+    * spill: faint (alpha < 128) pixels away from the design whose colour leans
+      to the key's complement (e.g. green dust left on a magenta key) — the
+      unmixing amplifies tiny key variations into these specks;
+    * ghosts: isolated islands whose strongest pixel is still faint and that
+      are only a few pixels big.
+    Real strokes are never touched: anything within 1.5 px of a pixel of
+    alpha >= 200 is kept, and islands with any solid pixel are kept.
+    """
+    import cv2
+    import numpy as np
+
+    alpha = rgba[:, :, 3]
+    rgb = rgba[:, :, :3].astype(np.int16)
+    high = [i for i in range(3) if key[i] > 128]
+    low = [i for i in range(3) if key[i] <= 128]
+    spill = np.zeros(alpha.shape, bool)
+    if high and low:
+        anti = rgb[..., low].min(-1) - rgb[..., high].max(-1)
+        reach = cv2.distanceTransform((alpha < KEY_UNMATTE_SOURCE_ALPHA).astype(np.uint8), cv2.DIST_L2, 3)
+        spill = (alpha > 0) & (alpha < KEY_NOISE_MAX_ALPHA) & (anti > KEY_NOISE_CAST) & (reach > KEY_NOISE_REACH)
+        alpha[spill] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((alpha > 0).astype(np.uint8), connectivity=8)
+    peak = np.zeros(count, np.int32)
+    np.maximum.at(peak, labels.ravel(), alpha.ravel().astype(np.int32))
+    ids = np.nonzero((peak < KEY_NOISE_MAX_ALPHA) & (stats[:, cv2.CC_STAT_AREA] <= KEY_GHOST_MAX_PX))[0]
+    ids = ids[ids > 0]
+    ghost = np.isin(labels, ids) if ids.size else np.zeros(alpha.shape, bool)
+    alpha[ghost] = 0
+    return int(spill.sum()), int(ghost.sum())
+
+
+def _unmatte_key(rgba: np.ndarray, key: tuple[int, int, int], radius: int = KEY_UNMATTE_RADIUS) -> int:
+    """Give each rim pixel the clean design colour it was mixed from.
+
+    For a rim pixel (0 < alpha < 250, within ``radius`` of the background) the
+    colour ChatGPT drew is ``C = a*F + (1-a)*K``. Every nearly-opaque pixel S
+    within ``radius`` is a candidate source: C should lie on the segment K→S.
+    The candidate with the smallest residual (plus a penalty for sources that
+    are themselves key-tinted) wins, and the pixel takes S's colour — alpha is
+    left exactly as unmixed, so the soft anti-aliased transition survives.
+    A pixel that matches no source (a genuine anti-aliasing colour, e.g. the
+    dark outline of a light fill) keeps its own colour: no new hues are made.
+    Returns the number of recoloured pixels.
+    """
+    import cv2
+    import numpy as np
+
+    alpha = rgba[:, :, 3]
+    clear = (alpha < BLEED_SOURCE_ALPHA).astype(np.uint8)
+    if not clear.any():
+        return 0
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    target = (cv2.dilate(clear, disc) > 0) & (alpha > 0) & (alpha < 250)
+    if not target.any():
+        return 0
+    k = np.array(key, np.float32)
+    key_range = max(float(_keyness(k[None, None], key)[0, 0]), 1.0)
+    colour = rgba[:, :, :3].astype(np.float32)
+    tint = _keyness(colour, key).astype(np.float32)
+    source = alpha >= KEY_UNMATTE_SOURCE_ALPHA
+    cleanest = cv2.erode(np.where(source, tint, np.float32(1e4)), disc)
+    # Only rim pixels are evaluated (a few % of the image).
+    ys, xs = np.nonzero(target)
+    a = alpha[ys, xs].astype(np.float32)[:, None] / 255.0
+    drawn_minus_key = a * colour[ys, xs] + (1.0 - a) * k - k
+    floor = cleanest[ys, xs]
+    h, w = alpha.shape
+    n = ys.size
+    best = np.full(n, np.inf, np.float32)
+    best_resid = np.full(n, np.inf, np.float32)
+    best_colour = colour[ys, xs].copy()
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if dy * dy + dx * dx > radius * radius + 1:
+                continue
+            cy, cx = ys + dy, xs + dx
+            inside = (cy >= 0) & (cy < h) & (cx >= 0) & (cx < w)
+            cy = np.clip(cy, 0, h - 1)
+            cx = np.clip(cx, 0, w - 1)
+            cand = colour[cy, cx]
+            direction = cand - k
+            norm = np.maximum((direction * direction).sum(-1), 1.0)
+            mix = (drawn_minus_key * direction).sum(-1) / norm
+            resid = np.linalg.norm(drawn_minus_key - mix[:, None] * direction, axis=-1)
+            score = resid + KEY_UNMATTE_PENALTY * np.maximum(
+                0.0, (tint[cy, cx] - floor) / key_range - KEY_UNMATTE_DEAD_ZONE
+            )
+            score[~(inside & source[cy, cx] & (mix >= 0.05) & (mix <= 1.05))] = np.inf
+            better = score < best
+            best[better] = score[better]
+            best_resid[better] = resid[better]
+            best_colour[better] = cand[better]
+    fix = best_resid < KEY_UNMATTE_MAX_RESIDUAL
+    fy, fx = ys[fix], xs[fix]
+    new = np.rint(best_colour[fix]).astype(np.uint8)
+    changed = int((np.abs(new.astype(np.int16) - rgba[fy, fx, :3].astype(np.int16)).sum(-1) > 3).sum())
+    rgba[fy, fx, :3] = new
+    return changed
+
+
+def _bleed_hidden(rgba: np.ndarray) -> None:
+    """Fully transparent pixels take the colour of the nearest visible design pixel.
+
+    Their RGB is invisible in the file, but resizing / the 4x AI upscale mixes
+    it into the rim; left as the key colour it comes back as a tinted halo.
+    """
+    import cv2
+    import numpy as np
+
+    alpha = rgba[:, :, 3]
+    hidden = alpha == 0
+    source = alpha >= BLEED_SOURCE_ALPHA
+    if not source.any():
+        source = alpha > 0
+    if not hidden.any() or not source.any():
+        return
+    _, labels = cv2.distanceTransformWithLabels(
+        (~source).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    lut = np.zeros((int(labels.max()) + 1, 3), np.uint8)
+    lut[labels[source]] = rgba[source][:, :3]
+    rgba[hidden, :3] = lut[labels[hidden]]
+
+
 def _resize_premultiplied(
     rgba: np.ndarray,
     size: tuple[int, int],
@@ -228,6 +395,10 @@ class PostProcessOptions:
     width: int | None = None
     height: int | None = None
     canvas_padding: int = 0
+    # Background colour of a chroma cutout (#RRGGBB). When set, the rim is
+    # cleaned key-aware (spill despeckle + unmatting + hidden-colour bleed)
+    # instead of the max-filter defringe and the alpha re-smoothing.
+    matte_key: str | None = None
 
     def canvas_size(self) -> tuple[int, int] | None:
         """Target canvas (width, height), or ``None`` to keep the source size."""
@@ -243,6 +414,13 @@ class PostProcessOptions:
         opts.defringe_radius = int(opts.defringe_radius)
         opts.erosion_px = int(round(float(opts.erosion_px)))
         opts.canvas_padding = int(opts.canvas_padding)
+        if opts.matte_key is not None and parse_key(opts.matte_key) is None:
+            raise AppError(
+                "invalid_postprocess_options",
+                "matte_key phải có dạng #RRGGBB.",
+                422,
+                detail={"matte_key": opts.matte_key},
+            )
 
         if opts.padding < 0:
             raise AppError(
@@ -334,6 +512,8 @@ class PostProcessResult:
     stage_timings_ms: dict[str, int]
     processing_time_ms: int
     output_size_bytes: int
+    edge_mode: str = "legacy"
+    edge_cleanup: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -397,7 +577,7 @@ class PostProcessor:
 
         logger.info(
             "Post-processed | src=%dx%d | out=%dx%d | crop=%s | defringe=%s | "
-            "erosion=%dpx | edge=%s | canvas=%s | dpi=%s | %d ms | %d bytes",
+            "erosion=%dpx | edge=%s (%s %s) | canvas=%s | dpi=%s | %d ms | %d bytes",
             result.source_width,
             result.source_height,
             result.content_width,
@@ -406,6 +586,8 @@ class PostProcessor:
             result.defringe_applied,
             result.erosion_px,
             result.edge_refined,
+            result.edge_mode,
+            result.edge_cleanup or "",
             (result.canvas_width, result.canvas_height) if result.resized else None,
             result.dpi if result.dpi_verified else "unverified",
             result.processing_time_ms,
@@ -488,14 +670,23 @@ class PostProcessor:
         rgba, crop_box = self._stage_crop(rgba, opts, timings)
         # Opaque core (alpha == 255) captured once: colour source for every
         # defringe sweep, immune to erosion/refinement shrinking it later.
-        core = (rgba[:, :, 3] == 255).astype(np.uint8)
-        rgba, defringed = self._stage_defringe(rgba, core, opts, timings)
-        rgba, erosion_applied = self._stage_erosion(rgba, opts, timings)
-        alpha_floor = self._alpha_floor()
-        rgba, refined, repaired = self._stage_edge_refine(
-            rgba, core, opts, timings, alpha_floor
-        )
-        del core
+        key = parse_key(opts.matte_key)
+        cleanup: dict[str, int] | None = None
+        if key is not None:
+            rgba, defringed, cleanup = self._stage_key_cleanup(rgba, key, opts, timings)
+            rgba, erosion_applied = self._stage_erosion(rgba, opts, timings)
+            if erosion_applied:
+                _bleed_hidden(rgba)
+            refined = repaired = False
+        else:
+            core = (rgba[:, :, 3] == 255).astype(np.uint8)
+            rgba, defringed = self._stage_defringe(rgba, core, opts, timings)
+            rgba, erosion_applied = self._stage_erosion(rgba, opts, timings)
+            alpha_floor = self._alpha_floor()
+            rgba, refined, repaired = self._stage_edge_refine(
+                rgba, core, opts, timings, alpha_floor
+            )
+            del core
         rgba, paste = self._stage_canvas(rgba, opts, timings)
 
         alpha = rgba[:, :, 3]
@@ -535,6 +726,8 @@ class PostProcessor:
             stage_timings_ms=timings,
             processing_time_ms=int((time.perf_counter() - started) * 1000),
             output_size_bytes=0,
+            edge_mode="key_unmatte" if key is not None else "legacy",
+            edge_cleanup=cleanup,
         )
         return out_image, result
 
@@ -589,6 +782,31 @@ class PostProcessor:
         )
         del rgba  # release the pre-crop frame promptly
         return cropped, (left, top, right, bottom)
+
+    @staticmethod
+    def _stage_key_cleanup(
+        rgba: np.ndarray,
+        key: tuple[int, int, int],
+        opts: PostProcessOptions,
+        timings: dict[str, int],
+    ) -> tuple[np.ndarray, bool, dict[str, int]]:
+        """Key-aware rim cleanup for chroma cutouts (replaces defringe + edge_refine).
+
+        1. despeckle: drop faint key-spill dust and tiny faint islands;
+        2. unmatte: rim pixels take the clean design colour they were mixed
+           from (alpha untouched → soft, continuous transition, no on/off
+           specks; holes and gaps keep their exact alpha);
+        3. bleed: invisible pixels take the nearest design colour so resizing
+           and the 4x upscale cannot pull the key back into the edge.
+        """
+        stats = {"spill_px": 0, "ghost_px": 0, "unmatted_px": 0}
+        with _measure(timings, "key_cleanup_ms"):
+            stats["spill_px"], stats["ghost_px"] = _despeckle_key_noise(rgba, key)
+            if opts.defringe:
+                stats["unmatted_px"] = _unmatte_key(rgba, key)
+            _bleed_hidden(rgba)
+        logger.debug("Key cleanup | key=%s | %s", key, stats)
+        return rgba, bool(opts.defringe), stats
 
     @staticmethod
     def _stage_defringe(
@@ -667,7 +885,9 @@ class PostProcessor:
         """Smooth the alpha contour, then repair the shoulder smoothing adds.
 
         Gaussian smoothing + contrast LUT keeps the 50% crossing (and the
-        silhouette position) fixed while narrowing the ramp. Hairline
+        silhouette position) fixed while narrowing the ramp; a coverage
+        guard then keeps every pixel on its side of the 50 % line, so no
+        stroke pixel is lost and no gap is filled. Hairline
         strokes and small glyphs — anything morphological opening at 3x3
         wipes out — keep their original alpha, because the Gaussian ramp
         would otherwise fade a 1px stroke to ~30% opacity; this is the same
@@ -707,7 +927,17 @@ class PostProcessor:
             refined_alpha = cv2.LUT(smoothed, _edge_lut())
             del smoothed
             refined_alpha[thin] = alpha[thin]
-            del thin, alpha
+            del thin
+            # Coverage guard: smoothing may soften a contour but never move a
+            # pixel across the 50 % line. A stroke pixel (alpha >= 128) stays
+            # visible, so stroke ends, diagonals and 2-3 px lines cannot break
+            # into dashes; a gap pixel stays a gap, so close strokes do not
+            # merge into blobs.
+            solid = alpha >= 128
+            refined_alpha = np.where(
+                solid, np.maximum(refined_alpha, 128), np.minimum(refined_alpha, 127)
+            ).astype(np.uint8)
+            del solid, alpha
             if alpha_floor > 0:
                 refined_alpha[refined_alpha < alpha_floor] = 0
             rgba[:, :, 3] = refined_alpha

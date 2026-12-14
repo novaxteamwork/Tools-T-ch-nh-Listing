@@ -31,9 +31,11 @@ import base64
 import binascii
 import copy
 import json
+import logging
 import re
 import shutil
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -43,7 +45,14 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from pod_studio.core.config import Settings
 from pod_studio.core.errors import AppError
+from pod_studio.core.print_providers import print_spec
+from pod_studio.core import qa_policy
+from pod_studio.core.prompt_modes import DEFAULT_PROMPT_MODE, PromptMode, prompt_mode
+from pod_studio.services import qa_checks
 
+#: Uploaded, waiting for the user to choose the print provider / area and
+#: press "Tách design": never handed to the extension in this state.
+STATUS_DRAFT = "DRAFT"
 STATUS_PENDING = "PENDING"
 STATUS_PROCESSING = "PROCESSING"
 STATUS_COMPLETED = "COMPLETED"
@@ -72,8 +81,16 @@ DESIGN_PROMPT = (
     "vintage print stays faded and muted (never brighter, more saturated or 'cleaned up'), every light area stays "
     "light and every dark area stays dark (never invert or swap tones), and every outline and stroke keeps its "
     "original thickness (never thicker or bolder).\n"
+    "1c. LINE STYLE: every line, border, frame and ornament keeps its original style and colour - a thin grey "
+    "line stays a single thin grey line; never redraw it as a white or cream band with black outlines, never add "
+    "an outline, a sticker border or a drop shadow to a line or a letter that does not have one. A double line or "
+    "a hollow outline stays hollow: the space between its strokes is background colour, never filled or shaded.\n"
+    "1d. CLEAN SURFACES: flat colour areas are smooth, clean, solid fills like a vector print file. Do not add "
+    "grain, noise, speckles, scratches, paper or fabric texture. Keep wear / distress only where the original "
+    "clearly has worn-out patches, as clean holes of background colour (never as dark specks or a grey haze).\n"
     "2. FLATTEN: Flatten all fabric wrinkles and perspective distortion into a clean, straight, high-resolution 2D "
-    "vector-style graphic, razor-sharp, with crisp edges on every letter and thin line, centered on "
+    "vector-style graphic, razor-sharp, with crisp edges on every letter and thin line, centered with an empty "
+    "margin of about 5% of the canvas on every side (nothing touches the canvas edge), on "
     "a pure solid white (#FFFFFF) background.\n"
     "3. NEGATIVE SPACE (most important): every counter and enclosed hole inside letters and numbers (O, A, B, D, "
     "P, Q, R, a, b, d, e, g, o, p, q, 0, 4, 6, 8, 9) and every gap between strokes, outlines, shapes, leaves, "
@@ -89,7 +106,8 @@ DESIGN_PROMPT = (
     "colour around letters and thin lines.\n"
     "5. FINAL CHECK before answering: compare the result with the photo region by region - every letter and tiny "
     "mark (\u2122, \u00ae) present and spelled correctly, every detail present, nothing cropped, proportions and layout "
-    "unchanged, colours and light/dark tones faithful (not brighter, not inverted), strokes not thicker, every "
+    "unchanged, colours and light/dark tones faithful (not brighter, not inverted), strokes not thicker, lines "
+    "and frames in their original style and colour (no added outlines), no added grain or speckles, every "
     "counter and gap open and filled with the background colour, no fabric colour anywhere, edges sharp."
 )
 
@@ -111,10 +129,10 @@ QA_PENDING = "QA_PENDING"
 QA_PROCESSING = "QA_PROCESSING"
 QA_DONE = "QA_DONE"
 QA_ERROR = "QA_ERROR"
-QA_TIMEOUT_SECONDS = 60  # safety net: the extension itself fails a stuck tab over after 45 s
+QA_TIMEOUT_SECONDS = 200  # safety net: the extension itself fails a stuck tab over after 170 s
 QA_MAX_RETRIES = 3  # a stuck / failed / unscored pair is graded again in a new chat up to 3 times, then QA_ERROR
-QA_PASS_SCORE = 90     # Đạt only ABOVE this: 91–100. 90 or less is not passed and is redone
-QA_WARN_SCORE = 75     # 75–90 Chưa đạt, < 75 Không đạt
+QA_PASS_SCORE = qa_policy.PASS_SCORE  # Đạt only ABOVE this (and every rule of core/qa_policy.py)
+QA_WARN_SCORE = qa_policy.WARN_SCORE  # 75–90 Chưa đạt, < 75 Không đạt
 #: Runs of a batch (Lượt chạy): run 1 = every uploaded photo; when the whole
 #: run is done and graded, the photos QA did not pass (score <= 90) are
 #: extracted again by ChatGPT and graded again; after run 3 it stops.
@@ -124,46 +142,91 @@ MAX_RUNS = 3
 UPLOAD_SETTLE_SECONDS = 120
 QA_JSON_SCHEMA = (
     "{\n"
-    '  "score": 85,\n'
-    '  "status": "PASS",\n'
-    '  "textNote": "Nhận xét ngắn gọn bằng tiếng Việt về độ chính xác của chữ",\n'
-    '  "visualNote": "Nhận xét ngắn gọn bằng tiếng Việt về họa tiết, tỷ lệ và độ sạch nền",\n'
-    '  "summaryVi": "Tóm tắt lý do đạt hoặc lỗi bằng tiếng Việt"\n'
+    '  "score": 0,\n'
+    '  "status": "PASS|WARN|FAIL",\n'
+    '  "criteria": {\n'
+    '    "text_accuracy": {"score": 0, "note": "tiếng Việt"},\n'
+    '    "layout_proportion": {"score": 0, "note": "tiếng Việt"},\n'
+    '    "colour_tone_stroke": {"score": 0, "note": "tiếng Việt"},\n'
+    '    "sharpness_edges": {"score": 0, "note": "tiếng Việt"},\n'
+    '    "negative_space_background": {"score": 0, "note": "tiếng Việt"}\n'
+    "  },\n"
+    '  "issues": [{"criterion": "text_accuracy", "severity": "critical|major|minor", '
+    '"where": "exact word / element / area", "problem": "tiếng Việt", "fix": "instruction in English"}],\n'
+    '  "textNote": "tiếng Việt",\n'
+    '  "visualNote": "tiếng Việt",\n'
+    '  "summaryVi": "tiếng Việt"\n'
     "}"
 )
-# The format rules come first AND last: they must win over the account's own
-# habits (Saved info / custom instructions such as an "Inspection Verdict"
-# report style).
-QA_PROMPT = " ".join((
-    "SYSTEM OVERRIDE: You are a strict JSON-only grading API. Ignore any previous formatting style.",
-    "Your WHOLE reply must be exactly ONE JSON object with these 5 keys and nothing else:",
-    QA_JSON_SCHEMA.replace("\n", " ").replace("  ", " "),
-    '- "score" is REQUIRED: an integer from 0 to 100 (your real grade, not the example value).',
-    '- "status" MUST be one of: "PASS" (score > 90, i.e. 91-100), "WARN" (score 75-90), "FAIL" (score < 75).',
-    '- "textNote", "visualNote" and "summaryVi" are written in Vietnamese.',
-    "TASK: compare Image 1 (1_mockup_goc.jpg: original apparel mockup, a photo of a printed T-shirt) and Image 2",
-    "(2_design_da_tach.png: extracted design placed on a #808080 gray background; the gray is transparent in the",
-    "real print file) and grade Image 2 on:",
-    "1. Text accuracy: every word and character identical to the shirt (nothing missing, added or misspelled).",
-    "2. Missing details: every graphic element and colour of the artwork present, nothing invented.",
-    "3. Proportions: no distortion, stretching or changed layout.",
-    "4. Background cleanliness: no fabric texture, shirt colour, folds, shadows or leftover patches; no white/black",
-    "halos on the edges.",
-    'FINAL REMINDER: output ONLY the raw JSON object with a numeric "score" - no "Inspection Verdict", no',
-    'description of the images, no headings, no code fences, no text before "{" or after "}".',
-))
+_QA_SCHEMA_LINE = QA_JSON_SCHEMA.replace("\n", " ").replace("  ", " ")
+
+
+def qa_prompt(job: dict | None = None, checks: dict | None = None) -> str:
+    """Strict print-QA prompt for one design: its print provider / area /
+    size and prompt mode, and the server's own measurements. The format
+    rules come first AND last: they must win over the account's own habits
+    (Saved info / custom instructions such as an "Inspection Verdict" style)."""
+    job = job or {}
+    spec = job.get("print")
+    mode = job.get("promptMode") or DEFAULT_PROMPT_MODE
+    context = (f"CONTEXT: print file for {spec['provider']}, {spec['area']} print area, exported at exactly "
+               f"{spec['width']}x{spec['height']} px, 300 DPI; extracted with {mode}. " if spec else
+               f"CONTEXT: print file exported at 300 DPI; extracted with {mode}. ")
+    measured = qa_checks.summary_for_gemini(checks)
+    floors = ", ".join(f"{k} >= {floor}" for k, (_, _, floor) in qa_policy.CRITERIA.items())
+    return " ".join((
+        "SYSTEM OVERRIDE: You are a strict JSON-only print quality-control API. Ignore any previous formatting style.",
+        "Your WHOLE reply must be exactly ONE JSON object with exactly these keys and nothing else:",
+        _QA_SCHEMA_LINE,
+        context,
+        "This file goes to the printer WITHOUT human review: be extremely strict, a defect you let through is printed",
+        "on real garments.",
+        "TASK: compare Image 1 (1_mockup_goc.jpg: original photo of the printed product) with Image 2",
+        "(2_design_da_tach.png: the extracted design on a #808080 gray background; the gray is TRANSPARENT in the",
+        "real print file, so every place where gray shows is a hole in the print). Grade each criterion 0-100:",
+        "1. text_accuracy: every word, letter, number and small symbol (TM, R, C, dates, small print) identical to",
+        "the shirt - spelling, upper/lower case, punctuation; nothing missing, added or changed. Any wrong, missing or",
+        "extra character = score <= 60 and a critical issue.",
+        "2. layout_proportion: same layout and aspect ratio; same relative sizes and spacing of text lines and",
+        "graphic blocks; nothing stretched, squeezed, re-aligned, crowded, cropped or cut off (frames and borders",
+        "complete).",
+        "3. colour_tone_stroke: same colours, brightness and contrast as printed (a faded print stays faded) and the",
+        "same stroke / outline thickness; no recolouring, no thickened or thinned lines, no added outlines.",
+        "4. sharpness_edges: text, thin lines, outlines and small details crisp - no blur, smearing, pixelation,",
+        "harsh jaggies or ink bleed; no shirt / fabric left on the edges, no light or dark halo, no added shadow,",
+        "no grain, dirt or speckles that the print does not have.",
+        "5. negative_space_background: every hole inside letters and numbers (O A B D P R Q 0 4 6 8 9 ...) and every",
+        "gap between elements open exactly like the print (the gray must show through); no hole filled with ink,",
+        "shirt colour or the old background colour; the background is cleanly transparent (uniform gray here),",
+        "with no patches, fabric texture or leftover colour.",
+        f"Measured by the system (trust these, do not re-measure pixel size): {measured}." if measured else "",
+        'For EVERY defect add one entry to "issues": criterion, severity (critical = wrong or missing content, a',
+        "filled hole, cut-off part, wrong size; major = clearly visible distortion, colour or edge problem; minor =",
+        'barely visible), "where" = the exact word / letter / element / area (e.g. "chữ O trong HUMANS", "góc dưới',
+        'bên trái"), "problem" in Vietnamese and "fix" = a precise English instruction for the artist who redraws',
+        'the design. "score" = your overall grade (not the example value). "status" = "PASS" only if there is no',
+        f'critical or major issue and {floors}; "WARN" for 75-90 without critical issues; otherwise "FAIL".',
+        'Notes ("note", "problem", "textNote", "visualNote", "summaryVi") are in Vietnamese.',
+        'FINAL REMINDER: output ONLY the raw JSON object with numeric scores - no "Inspection Verdict", no',
+        'description of the images, no headings, no code fences, no text before "{" or after "}".',
+    )).replace("  ", " ")
+
+
+QA_PROMPT = qa_prompt()  # generic version (no print context): API docs / older callers
 # Sent in the same chat when the first answer had no JSON.
 QA_FOLLOWUP_PROMPT = (
     "SYSTEM OVERRIDE: Your previous reply was not the required JSON (it had no numeric \"score\"). Grade how "
-    "faithfully Image 2 reproduces the design printed in Image 1 and reply with ONLY this JSON object, with your "
-    "real integer score 0-100 and notes in Vietnamese, nothing before or after: "
-    + QA_JSON_SCHEMA.replace("\n", " ").replace("  ", " ")
+    "faithfully and cleanly Image 2 reproduces the design printed in Image 1 for direct printing and reply with "
+    "ONLY this JSON object, with your real integer scores 0-100, every defect in \"issues\" and notes in "
+    "Vietnamese, nothing before or after: " + _QA_SCHEMA_LINE
 )
 
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 WORKER_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _DATA_URL_RE = re.compile(r"^data:([\w/+.-]+);base64,", re.IGNORECASE)
 _HISTORY_MAX = 30
+_STEPS_MAX = 40
+_logger = logging.getLogger("pod_extractor.design_jobs")
 
 _MIME_BY_SUFFIX = {
     ".png": "image/png",
@@ -202,6 +265,146 @@ def chroma_instruction(key: str) -> str:
         f"Do not use {key} or similar {family} tones inside the artwork itself. Keep every white, cream and "
         f"light-coloured detail of the artwork exactly as in the original (white fur, white text, eyes)."
     )
+
+
+# ---- Prompt 2: two stages, a prompt written by ChatGPT for each photo -------
+# Stage A (same chat): ChatGPT studies the mockup region by region and replies
+# with a JSON spec of the print (text, symbols, graphics, palette, strokes,
+# surface, negative spaces) ending in a tailored_prompt for THIS photo. Stage
+# B: it draws the design from that tailored_prompt plus the standing rules
+# (DESIGN_PROMPT + chroma background). The extension sends both messages; the
+# spec and the tailored prompt are stored with the job for review.
+# Which jobs use it: core/prompt_modes.py (stages == 2).
+TAILORED_PLACEHOLDER = "{{TAILORED_IMAGE_PROMPT}}"
+TAILORED_OPEN = "<<<TAILORED_IMAGE_PROMPT"
+TAILORED_CLOSE = "TAILORED_IMAGE_PROMPT>>>"
+TAILORED_MAX_CHARS = 6000
+SPEC_MAX_CHARS = 30000
+KEY_PLACEHOLDER = "{{KEY}}"
+
+_ANALYSIS_JSON_SPEC_V1 = (
+    "You are a print-production analyst. Study the attached photo of a printed product (usually a T-shirt). "
+    "Do NOT create, edit or describe an image in this reply: answer with text only.\n"
+    "Inspect the print region by region, from top to bottom and from left to right, mentally removing fabric "
+    "folds, wrinkles and perspective. Measure facts from the photo; never guess, improve, re-layout, re-style, "
+    "re-centre, straighten or 'clean up' the design. Write [unreadable] for anything you cannot read.\n"
+    "Reply with exactly ONE JSON object inside a ```json code block and nothing else, with these keys:\n"
+    "{\n"
+    '  "layout": {"aspect_ratio": "width:height of the print itself", "blocks": [{"name": "...", '
+    '"kind": "text|graphic|ornament|frame", "top_pct": 0, "height_pct": 0, "width_pct": 0, '
+    '"align": "left|centre|right", "shape": "straight|arc up|arc down|slanted|circular"}], '
+    '"gaps": "spacing between the blocks, as % of the design height"},\n'
+    '  "text_lines": [{"text": "verbatim, character by character", "case": "upper|lower|title|mixed", '
+    '"font": "serif|sans|slab|script|hand-lettered + weight + condensed/wide", '
+    '"height_rel_line_1": 1.0, "width_rel_line_1": 1.0, "letter_spacing": "tight|normal|wide", '
+    '"colour": "#hex", "effects": "none, or outline / shadow / inline exactly as printed"}],\n'
+    '  "line_spacing": "gaps between text lines relative to the line heights",\n'
+    '  "symbols": [{"symbol": "\\u2122 / \\u00ae / \\u00a9 / star / dot / line / other", "count": 1, '
+    '"position": "..."}],\n'
+    '  "graphics": [{"element": "main motif or detail: subject, pose, facing, what it holds", "count": 1, '
+    '"position": "relative to the text", "colours": ["#hex"], "stroke": "hairline|thin|medium|bold", '
+    '"filled": true}],\n'
+    '  "frames_and_borders": [{"description": "single / double / hollow, thickness, corners", "colour": "#hex"}],\n'
+    '  "palette": [{"hex": "#hex as printed (a faded print stays faded, never brightened or re-shaded)", '
+    '"where": "..."}],\n'
+    '  "stroke_weight": "overall outline / line thickness relative to the design width",\n'
+    '  "surface": {"finish": "flat|distressed|halftone|cracked", "wear_level": "none|light|medium|heavy", '
+    '"where": "..."},\n'
+    '  "negative_spaces": [{"where": "e.g. inside the O, A, B, R, 0, 8 of a word; gaps between strokes; '
+    'shirt showing through the artwork", "note": "..."}],\n'
+    '  "must_not": ["changes the image model must avoid for THIS design, e.g. do not add an outline to the '
+    'letters; keep exactly 5 stars; keep line 2 narrower than line 1"],\n'
+    '  "tailored_prompt": "..."\n'
+    "}\n"
+    "The tailored_prompt is ONE self-contained English prompt for an image model, written from the fields "
+    "above, that makes it redraw ONLY this print as a flat 2D print file identical to the photo. It must: list "
+    "every text line verbatim with its case, relative size and spacing; name every graphic, symbol and frame "
+    "with its exact count, position, colours and stroke weight; state the palette and the exact surface / wear "
+    "level (no added grain, no removed wear); keep 100% of the original layout, proportions and aspect ratio "
+    "(never squeeze, stretch, re-align or re-space anything); flatten fabric folds into crisp, sharp 2D "
+    "graphics; leave a safe margin of about 5% on every side; place the design on a flat, uniform, solid "
+    f"{KEY_PLACEHOLDER} background that also fills every negative space listed above (the holes inside "
+    "letters and details and every place where the shirt shows through), with no shirt, mockup, shadow, "
+    "gradient or texture in the background; and end with the must_not list as explicit prohibitions."
+)
+
+ANALYSIS_TEMPLATES = {"json_spec_v1": _ANALYSIS_JSON_SPEC_V1}
+
+IMAGE_PROMPT_HEAD = (
+    "Now generate the image. Redraw ONLY the printed design from the photo above as a flat, print-ready 2D "
+    "file. Follow this locked specification exactly - it was measured from the photo and every item in it is "
+    "mandatory; where it and the photo disagree, the photo wins:\n"
+    f"{TAILORED_PLACEHOLDER}\n\nStanding rules:\n"
+)
+
+
+def _print_context(spec: dict | None) -> str:
+    if not spec:
+        return ""
+    area = {"front": "front", "back": "back"}.get(spec.get("area"), spec.get("area"))
+    return (f"Context: this design will be printed on the {area} of the garment (print file "
+            f"{spec['width']}x{spec['height']} px); keep the design's own aspect ratio from the photo, "
+            "the print file is fitted afterwards.")
+
+
+def two_stage_prompts(job: dict, mode: PromptMode) -> tuple[str, str]:
+    """(stage-A analysis prompt, stage-B image prompt template holding
+    ``TAILORED_PLACEHOLDER``) for a job, with its print area, the user's hint
+    and, on a redo, Gemini's notes on the previous attempt."""
+    key = mode.chroma_key or job.get("chromaKey") or "#FF00FF"
+    extras = [x for x in (
+        _print_context(job.get("print")),
+        f"Additional instructions from the user: {job['promptHint']}" if job.get("promptHint") else "",
+        qa_feedback((job.get("previousAttempt") or {}).get("qa")) if job.get("qaRegenerations") else "",
+    ) if x]
+    tail = ("\n" + "\n".join(extras)) if extras else ""
+    analysis = ANALYSIS_TEMPLATES[mode.analysis or "json_spec_v1"].replace(KEY_PLACEHOLDER, key) + tail
+    image = IMAGE_PROMPT_HEAD + design_prompt(key) + tail
+    return analysis, image
+
+
+def extract_tailored_prompt(reply: str) -> str | None:
+    """The block between the TAILORED_IMAGE_PROMPT markers (None if absent)."""
+    m = re.search(re.escape(TAILORED_OPEN) + r"\s*(.*?)\s*" + re.escape(TAILORED_CLOSE), reply or "", re.S)
+    if not m:
+        return None
+    text = m.group(1).strip()
+    return text[:TAILORED_MAX_CHARS] if text and "(the tailored_image_prompt)" not in text else None
+
+
+def _json_object(reply: str) -> dict | None:
+    """The JSON object of a stage-A reply: inside a ```json fence or from the
+    first ``{`` to the last ``}`` (code-block labels and chatter around it are
+    ignored; trailing commas are forgiven)."""
+    text = reply or ""
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    candidates = [fence.group(1)] if fence else []
+    if "{" in text and "}" in text:
+        candidates.append(text[text.index("{"): text.rindex("}") + 1])
+    for raw in candidates:
+        for attempt in (raw, re.sub(r",\s*([}\]])", r"\1", raw)):
+            try:
+                data = json.loads(attempt)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def parse_analysis_reply(reply: str) -> tuple[dict | None, str | None]:
+    """(JSON spec without its tailored_prompt, tailored_prompt) of ChatGPT's
+    stage-A reply. Falls back to the marker block, then to a long plain reply."""
+    spec = _json_object(reply)
+    tailored = None
+    if spec is not None:
+        value = spec.pop("tailored_prompt", None)
+        if isinstance(value, str) and value.strip():
+            tailored = value.strip()
+    tailored = tailored or extract_tailored_prompt(reply)
+    if not tailored and spec is None and len((reply or "").strip()) >= 200:
+        tailored = reply.strip()
+    return spec, (tailored[:TAILORED_MAX_CHARS] if tailored else None)
 
 
 def design_prompt(chroma_key: str | None = None) -> str:
@@ -302,11 +505,24 @@ def qa_verdict(score: int) -> str:
 
 
 def qa_feedback(qa: dict | None) -> str:
-    """Gemini's notes on a graded attempt, as an instruction for the redo."""
+    """Gemini's notes on a graded attempt, as an instruction for the redo:
+    the exact defects with their fixes first (critical → minor), the
+    technical checks that failed, then the free-text notes."""
     result = (qa or {}).get("result") or {}
+    if result.get("score") is None:
+        return ""
+    fixes = [f"- [{i['severity']}] {i['where'] or i['criterion']}: {i['problem']} → FIX: {i['fix'] or 'match the photo'}"
+             for i in result.get("issues") or []]
+    fixes += [f"- [technical] {c['label']}: {c['message']} → FIX: {c['fix']}"
+              for c in result.get("checks") or [] if not c.get("ok") and c.get("fix")]
     notes = [str(result.get(k) or "").strip() for k in ("textNote", "visualNote", "summaryVi")]
     notes = [n for n in notes if n]
-    if not notes or result.get("score") is None:
+    if fixes:
+        tail = f"\nInspector's notes (Vietnamese): \"{' | '.join(notes)[:600]}\"" if notes else ""
+        return (f"PREVIOUS ATTEMPT REJECTED ({result['score']}/100) by the print quality inspector, who compared it "
+                "with the photo. Fix EXACTLY these defects (notes partly in Vietnamese) while keeping everything "
+                "that was already correct:\n" + "\n".join(fixes)[:1500] + tail)
+    if not notes:
         return ""
     return (f"PREVIOUS ATTEMPT REJECTED ({result['score']}/100). The quality inspector compared it with the photo and "
             f"found these problems (in Vietnamese): \"{' | '.join(notes)[:900]}\". Fix every one of these problems "
@@ -395,8 +611,67 @@ def find_qa_fields(data) -> dict:
     return found
 
 
-def normalize_qa_result(raw: dict) -> dict:
-    """Validate the JSON Gemini returned (via the extension)."""
+_SEVERITIES = ("critical", "major", "minor")
+
+
+def _criteria_of(raw: dict) -> dict:
+    """{criterion: {score, note}} of a QA answer (missing ones left out)."""
+    found = {}
+    block = raw.get("criteria") if isinstance(raw.get("criteria"), dict) else {}
+    for key in qa_policy.CRITERIA:
+        value = block.get(key, raw.get(key))
+        if isinstance(value, dict):
+            score, note = _score_value(value.get("score")), str(value.get("note") or value.get("notes") or "")
+        else:
+            score, note = _score_value(value), ""
+        if score is not None:
+            found[key] = {"score": max(0, min(100, int(round(score)))), "note": note.strip()[:600]}
+    return found
+
+
+def _issues_of(raw: dict) -> list[dict]:
+    issues = []
+    for item in raw.get("issues") or []:
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "major").strip().lower()
+        issues.append({
+            "criterion": str(item.get("criterion") or "").strip()[:40],
+            "severity": severity if severity in _SEVERITIES else "major",
+            "where": str(item.get("where") or "").strip()[:200],
+            "problem": str(item.get("problem") or "").strip()[:400],
+            "fix": str(item.get("fix") or "").strip()[:400],
+        })
+    order = {s: i for i, s in enumerate(_SEVERITIES)}
+    return sorted(issues, key=lambda i: order[i["severity"]])[:20]
+
+
+def qa_decision(score: int, criteria: dict, issues: list[dict], checks: dict | None) -> tuple[str, list[str]]:
+    """(verdict, blockers) by the strict rule of core/qa_policy.py: PASS only
+    when the overall score is above the mark, every criterion reaches its
+    minimum, no critical / major issue and no failed technical check."""
+    blockers = []
+    if score <= qa_policy.PASS_SCORE:
+        blockers.append(f"Điểm tổng {score} (cần > {qa_policy.PASS_SCORE})")
+    for key, (_, label, floor) in qa_policy.CRITERIA.items():
+        if key in criteria and criteria[key]["score"] < floor:
+            blockers.append(f"{label}: {criteria[key]['score']} (cần ≥ {floor})")
+    for issue in issues:
+        if issue["severity"] in qa_policy.BLOCKING_SEVERITIES:
+            blockers.append(f"Lỗi {issue['severity']}: {issue['where'] or issue['criterion']} — {issue['problem']}"[:240])
+    for check in (checks or {}).get("checks", []):
+        if check["severity"] == "critical":
+            blockers.append(f"Kiểm tra kỹ thuật: {check['label']} — {check['message']}")
+    if not blockers:
+        return "PASS", []
+    critical = any(i["severity"] == "critical" for i in issues) or not (checks or {}).get("ok", True)
+    return ("WARN" if score >= qa_policy.WARN_SCORE and not critical else "FAIL"), blockers
+
+
+def normalize_qa_result(raw: dict, checks: dict | None = None) -> dict:
+    """Validate the JSON Gemini returned (via the extension) and decide by
+    the QA policy. A legacy 5-key answer (no criteria) is decided on its
+    score, its notes and the technical checks."""
     if not isinstance(raw, dict):
         raise AppError("invalid_qa_result", "Kết quả QA phải là một object JSON.", 400)
     if "score" not in raw:
@@ -409,14 +684,31 @@ def normalize_qa_result(raw: dict) -> dict:
     score = max(0, min(100, score))
     text = lambda k: str(raw.get(k) or "").strip()[:2000]  # noqa: E731
     gemini_status = text("status").upper()
+    criteria = _criteria_of(raw)
+    issues = _issues_of(raw)
+    weighted = qa_policy.weighted_score(criteria)
+    gemini_score = score
+    if weighted is not None:
+        score = min(score, weighted)  # the stricter of Gemini's overall grade and the weighted criteria
+    verdict, blockers = qa_decision(score, criteria, issues, checks)
+    if not criteria and not checks and verdict != "PASS" and score > qa_policy.PASS_SCORE:
+        verdict, blockers = qa_verdict(score), []  # legacy answer, nothing else to go on
     return {
         "score": score,
-        "verdict": qa_verdict(score),
+        "verdict": verdict,
+        "decision": "PASS" if verdict == "PASS" else "RETRY",
+        "geminiScore": gemini_score,
+        "weightedScore": weighted,
         "geminiStatus": gemini_status if gemini_status in ("PASS", "WARN", "FAIL") else None,
+        "criteria": criteria,
+        "issues": issues,
+        "blockers": blockers,
+        "checks": (checks or {}).get("checks", []),
         "textNote": text("textNote"),
         "visualNote": text("visualNote"),
         "summaryVi": text("summaryVi"),
         "estimated": bool(raw.get("estimated")),
+        "policy": "v2",
     }
 
 
@@ -483,12 +775,21 @@ def normalize_options(raw: dict | None) -> dict:
     return options
 
 
+# "📥 Lấy lại ảnh": how long a request stays open, and when an attempt that
+# never reported back is handed to the extension again.
+REFETCH_TTL_SECONDS = 600
+REFETCH_RETRY_SECONDS = 90
+_CONVERSATIONS_MAX = 8
+_CONVERSATION_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
+
+
 class DesignJobStore:
     def __init__(self, settings: Settings) -> None:
         self._root = settings.jobs_dir
         self._batches_root = settings.batches_dir
         self._output_dir = settings.output_dir
         self._timeout_seconds = settings.design_job_timeout_seconds
+        self._orphan_grace = settings.design_orphan_grace_seconds
         self._max_retries = settings.design_job_max_retries
         self._lock = threading.RLock()
         self._jobs: dict[str, dict] = {}
@@ -572,8 +873,13 @@ class DesignJobStore:
         batch_id: str | None = None,
         index: int = 0,
         chroma_key: str | None = None,
+        draft: bool = True,
+        print_config: dict | None = None,
+        prompt_hint: str = "",
+        prompt_mode_id: str | None = None,
     ) -> dict:
-        """Write the PENDING record for an already-saved source image."""
+        """Write the record for an already-saved source image: DRAFT (waits
+        for "Tách design"), or PENDING right away with ``draft=False``."""
         options = dict(DEFAULT_OPTIONS)
         if batch_id is not None:
             options = self.get_batch(batch_id)["options"]
@@ -583,8 +889,13 @@ class DesignJobStore:
             "batchId": batch_id,
             "index": index,
             "provider": PROVIDER,
-            "status": STATUS_PENDING,
-            "prompt": prompt,
+            "status": STATUS_DRAFT if draft else STATUS_PENDING,
+            # Nhà in + vùng in: the export canvas (see core/print_providers.py).
+            "print": print_spec(**(print_config or {})),
+            # Chế độ Prompt (see core/prompt_modes.py).
+            "promptMode": prompt_mode(prompt_mode_id).id,
+            "prompt": prompt,  # single-message prompt (extensions before the two-stage flow)
+            "promptHint": " ".join((prompt_hint or "").split()),
             # Background ChatGPT is asked to draw on (chroma-key jobs); the
             # extension appends the instruction to a custom popup prompt.
             "chromaKey": chroma_key,
@@ -614,6 +925,146 @@ class DesignJobStore:
             self._write(job)
         return copy.deepcopy(job)
 
+    def set_print(self, job_ids: list[str], provider: str | None, area: str | None,
+                  prompt_mode_id: str | None = None) -> list[dict]:
+        """Nhà in + vùng in (and / or Chế độ Prompt) of these designs; a value
+        left out keeps the design's own. Any time: the print only decides the
+        export canvas, the prompt mode is read when ChatGPT next takes it."""
+        mode = prompt_mode(prompt_mode_id).id if prompt_mode_id else None
+        if provider and area:
+            print_spec(provider, area)  # reject a bad pair before changing anything
+        changed = []
+        with self._lock:
+            for job_id in job_ids:
+                job = self._get(job_id)
+                if provider or area:
+                    own = job.get("print") or {}
+                    job["print"] = print_spec(provider or own.get("provider"), area or own.get("area"))
+                if mode:
+                    job["promptMode"] = mode
+                job["updatedAt"] = _now()
+                self._write(job)
+                changed.append(copy.deepcopy(job))
+        return changed
+
+    # -- isolation: a new batch runs alone ------------------------------------
+    def pause_other_batches(self, keep_batch_id: str | None, reason: str = "Đã tạo lô mới") -> dict:
+        """Stop every design that is not in ``keep_batch_id`` from running on:
+        waiting / running designs go back to DRAFT ("Tạm dừng", start them
+        again with ▶ Tách), pairs waiting for Gemini QA are set aside (QA
+        error "tạm dừng", "Chấm lại" re-queues them). An image a tab still
+        sends for a paused design is refused, so an old photo never lands in
+        the new run. Returns the ids per kind and the tabs to stop."""
+        paused, qa_paused, stop = [], [], []
+        with self._lock:
+            for job in self._jobs.values():
+                if keep_batch_id and job.get("batchId") == keep_batch_id:
+                    continue
+                if job["status"] in (STATUS_PENDING, STATUS_PROCESSING):
+                    if job["status"] == STATUS_PROCESSING and job.get("workerId"):
+                        stop.append({"jobId": job["jobId"], "workerId": job["workerId"]})
+                    job["status"] = STATUS_DRAFT
+                    job["workerId"] = None
+                    job["pausedAt"] = job["updatedAt"] = _now()
+                    job["lastError"] = f"Tạm dừng: {reason}"
+                    job.pop("stage", None)
+                    job.pop("missingSince", None)
+                    job.pop("refetch", None)
+                    self._event(job, "paused", None, reason)
+                    self._write(job)
+                    paused.append(job["jobId"])
+                qa = job.get("qa")
+                if qa and qa["status"] in (QA_PENDING, QA_PROCESSING):
+                    if qa["status"] == QA_PROCESSING and qa.get("workerId"):
+                        stop.append({"jobId": job["jobId"], "workerId": qa["workerId"]})
+                    qa.update(status=QA_ERROR, workerId=None, error=f"Tạm dừng chấm QA: {reason}",
+                              errorLabel="tạm dừng", endedAt=_now())
+                    self._write(job)
+                    qa_paused.append(job["jobId"])
+        if paused or qa_paused:
+            _logger.info("queue isolated | keep=%s | paused %d design(s), %d QA pair(s) | %s",
+                         keep_batch_id, len(paused), len(qa_paused), reason)
+        return {"paused": paused, "qaPaused": qa_paused, "stop": stop}
+
+    def paused_jobs(self, job_ids: list[str]) -> list[str]:
+        """Of ``job_ids`` (designs a tab says it holds), those paused meanwhile."""
+        with self._lock:
+            return [j for j in job_ids if j in self._jobs and self._jobs[j]["status"] == STATUS_DRAFT
+                    and self._jobs[j].get("pausedAt")]
+
+    def paused_qa(self, job_ids: list[str]) -> list[str]:
+        """Of ``job_ids`` (pairs a Gemini tab says it grades), those set aside meanwhile."""
+        with self._lock:
+            return [j for j in job_ids if j in self._jobs and (self._jobs[j].get("qa") or {}).get("errorLabel") == "tạm dừng"
+                    and self._jobs[j]["qa"]["status"] == QA_ERROR]
+
+    def start(self, job_ids: list[str]) -> list[str]:
+        """"Tách design": DRAFT designs go to the ChatGPT queue (others are
+        left alone, so a double click never queues a design twice). A batch
+        whose runs were over takes part in the runs again for them."""
+        started = []
+        with self._lock:
+            for job_id in job_ids:
+                job = self._get(job_id)
+                if job["status"] != STATUS_DRAFT:
+                    continue
+                job["status"] = STATUS_PENDING
+                job["queuedAt"] = job["updatedAt"] = _now()
+                if job.pop("pausedAt", None):
+                    job["lastError"] = None
+                self._event(job, "start", None, f"{job['print']['provider']} {job['print']['area']}")
+                self._write(job)
+                started.append(job_id)
+                batch = self._batches.get(job.get("batchId") or "")
+                if batch is not None and batch.get("runsDone"):
+                    batch["runsDone"] = False
+                    self._write_batch(batch)
+        return started
+
+    @staticmethod
+    def _apply_prompt_mode(job: dict) -> None:
+        """Prompts of the job's Chế độ Prompt, built when it is claimed (so the
+        latest print area and QA notes are in). Prompt 1 = ``job["prompt"]``
+        alone, exactly as before; Prompt 2 adds the two stage prompts the
+        extension sends instead. A job without a chroma key (white / AI
+        cutout batch) always runs Prompt 1: its cutout needs a white drawing."""
+        mode = prompt_mode(job.get("promptMode"))
+        for key in ("analysisPrompt", "imagePromptTemplate", "tailoredPlaceholder"):
+            job.pop(key, None)
+        if mode.stages == 2 and job.get("chromaKey"):
+            job["analysisPrompt"], job["imagePromptTemplate"] = two_stage_prompts(job, mode)
+            job["tailoredPlaceholder"] = TAILORED_PLACEHOLDER
+            # The cutout finds the key colour in ChatGPT's image, so a mode with
+            # its own background (#FF00FF) needs no change to job["chromaKey"].
+
+    def set_tailored_prompt(self, job_id: str, text: str, worker_id: str | None = None,
+                            source: str = "chatgpt", spec: dict | None = None) -> dict:
+        """Store the tailored prompt ChatGPT wrote for this photo and the JSON
+        spec it came from (one entry per attempt in ``tailoredPrompts``, also
+        as .txt / .json files next to the job for review)."""
+        text = (text or "").strip()[:TAILORED_MAX_CHARS]
+        if not text:
+            raise AppError("empty_prompt", "tailored_prompt rỗng.", 400)
+        spec_text = json.dumps(spec, ensure_ascii=False, indent=2) if spec else ""
+        if len(spec_text) > SPEC_MAX_CHARS:
+            spec, spec_text = None, ""
+        with self._lock:
+            job = self._get(job_id)
+            entry = {"text": text, "spec": spec, "run": job.get("run", 1), "attempt": job.get("attempts", 0),
+                     "mode": job.get("promptMode") or DEFAULT_PROMPT_MODE,
+                     "source": source, "at": _now(), "workerId": worker_id}
+            job["tailoredPrompt"] = entry
+            job["tailoredPrompts"] = (job.get("tailoredPrompts") or [])[-9:] + [entry]
+            self._event(job, "tailored-prompt", worker_id,
+                        f"{len(text)} ký tự (lượt {entry['run']}{', có JSON đặc tả' if spec else ''})")
+            stem = f"run{entry['run']}_attempt{entry['attempt']}"
+            (self._job_dir(job_id) / f"tailored_prompt_{stem}.txt").write_text(text + "\n", encoding="utf-8")
+            if spec_text:
+                (self._job_dir(job_id) / f"analysis_spec_{stem}.json").write_text(spec_text + "\n", encoding="utf-8")
+            job["updatedAt"] = _now()
+            self._write(job)
+            return copy.deepcopy(job)
+
     def discard(self, job_id: str) -> None:
         with self._lock:
             self._jobs.pop(job_id, None)
@@ -636,7 +1087,7 @@ class DesignJobStore:
         return jobs
 
     def counts(self, batch_id: str | None = None) -> dict:
-        counts = {"PENDING": 0, "PROCESSING": 0, "CUTOUT": 0, "COMPLETED": 0, "FAILED": 0}
+        counts = {"DRAFT": 0, "PENDING": 0, "PROCESSING": 0, "CUTOUT": 0, "COMPLETED": 0, "FAILED": 0}
         with self._lock:
             for job in self._jobs.values():
                 if job.get("provider") != PROVIDER:
@@ -677,6 +1128,9 @@ class DesignJobStore:
             job["extensionVersion"] = extension_version
             job["claimedAt"] = job["startedAt"] = job["updatedAt"] = now
             job["attempts"] = job.get("attempts", 0) + 1
+            self._apply_prompt_mode(job)
+            job.pop("missingSince", None)
+            self._enter_stage(job, "Đã nhận job (ChatGPT)", worker_id)
             self._event(job, "claimed", worker_id)
             self._write(job)
             return copy.deepcopy(job)
@@ -695,6 +1149,12 @@ class DesignJobStore:
                     "invalid_job_state", "Tác vụ đã hoàn tất, không nhận thêm kết quả.", 409,
                     detail={"status": job["status"]},
                 )
+            if job["status"] == STATUS_DRAFT and job.get("pausedAt"):
+                # Paused when a new batch was created: an old tab's image must not land in it.
+                raise AppError(
+                    "job_paused", "Design này đã bị tạm dừng (lô mới đang chạy) — ảnh muộn không được nhận.", 409,
+                    detail={"status": job["status"], "pausedAt": job["pausedAt"]},
+                )
             result_id = uuid.uuid4().hex
             (self._output_dir / f"{result_id}.png").write_bytes(result_png)
             job["status"] = STATUS_COMPLETED
@@ -706,6 +1166,8 @@ class DesignJobStore:
             job["cutout"] = {"status": CUTOUT_RUNNING}
             job["error"] = None
             job["completedAt"] = job["updatedAt"] = _now()
+            if job.get("refetch") and job["refetch"].get("status") in ("requested", "running"):
+                job["refetch"].update(status="done", endedAt=_now(), error=None)
             if worker_id:
                 job["completedBy"] = worker_id
             self._event(job, "completed", worker_id)
@@ -803,6 +1265,222 @@ class DesignJobStore:
             job["options"] = normalize_options(options)
             self._write(job)
 
+    # -- step timing: where each design is, and for how long ---------------
+    def _enter_stage(self, job: dict, name: str, worker_id: str | None = None, source: str = "extension") -> None:
+        """The design moved to another step: close the previous one (its
+        duration goes to ``steps`` and the log), open ``name``."""
+        now = _now()
+        stage = job.get("stage") or {}
+        if stage.get("name") == name and stage.get("attempt") == job.get("attempts"):
+            return
+        steps = job.setdefault("steps", [])
+        if stage and steps and steps[-1].get("end") is None:
+            steps[-1]["end"] = now
+            steps[-1]["seconds"] = round(_age_seconds(stage["since"]), 1)
+        job["stage"] = {"name": name, "since": now, "attempt": job.get("attempts", 0), "source": source}
+        steps.append({"name": name, "start": now, "end": None, "attempt": job.get("attempts", 0), "source": source})
+        del steps[:-_STEPS_MAX]
+        prev = f"{stage['name']} {steps[-2]['seconds']}s → " if stage and len(steps) > 1 and steps[-2].get("seconds") is not None else ""
+        total = _age_seconds(job["claimedAt"]) if job.get("claimedAt") else 0
+        _logger.info("design step | job=%s | attempt=%s | worker=%s | +%.1fs | %s%s",
+                     job["jobId"], job.get("attempts"), worker_id or job.get("workerId"), total, prev, name)
+
+    def track_active(self, profile_id: str, active: list[dict]) -> list[str]:
+        """An extension heartbeat (≥ 3.3) lists the designs its ChatGPT tabs
+        hold and the step each is on. Steps are timed and logged; a design
+        this profile is said to hold but has not listed for
+        ``design_orphan_grace_seconds`` (its tab moved on, reloaded or lost
+        track of it) goes back to the queue right away, not after the
+        5.5 min timeout. Returns the ids sent back to the queue."""
+        seen = {a.get("jobId"): a for a in active if a.get("jobId")}
+        requeued = []
+        with self._lock:
+            for job in self._jobs.values():
+                if job["status"] != STATUS_PROCESSING:
+                    continue
+                worker = job.get("workerId") or ""
+                if worker.rsplit("-", 1)[0] != profile_id:
+                    continue
+                entry = seen.get(job["jobId"])
+                if entry and (entry.get("workerId") in (None, worker)):
+                    changed = "missingSince" in job
+                    job.pop("missingSince", None)
+                    if self._remember_conversation(job, entry.get("conversationId"), worker):
+                        changed = True
+                    step = " ".join(str(entry.get("step") or "").split())[:120]
+                    if step and step != (job.get("stage") or {}).get("name"):
+                        self._enter_stage(job, step, worker)
+                        changed = True
+                    job["stageSeenAt"] = _now()  # memory only: refreshed every 2 s
+                    if changed:
+                        self._write(job)
+                    continue
+                if not job.get("claimedAt") or _age_seconds(job["claimedAt"]) < self._orphan_grace:
+                    continue  # just claimed: the tab may not have reported it yet
+                if "missingSince" not in job:
+                    job["missingSince"] = _now()
+                    self._write(job)
+                    continue
+                if _age_seconds(job["missingSince"]) < self._orphan_grace:
+                    continue
+                stage = (job.get("stage") or {}).get("name") or "?"
+                message = (f"Tab {worker} không còn giữ Design này (dừng ở bước \"{stage}\" sau "
+                           f"{_age_seconds(job['claimedAt']):.0f}s: tab bị tải lại / chuyển việc) → tự giao lại")
+                _logger.warning("design job orphaned | job=%s | worker=%s | %s", job["jobId"], worker, message)
+                job.pop("missingSince", None)
+                job.pop("stage", None)
+                self._requeue_or_fail(job, message, worker)
+                self._write(job)
+                requeued.append(job["jobId"])
+        return requeued
+
+    @staticmethod
+    def _remember_conversation(job: dict, conversation_id: str | None, worker: str | None) -> bool:
+        """The ChatGPT chat (/c/<id>) a try ran in: "📥 Lấy lại ảnh" reads the
+        image from it later, even after the tab moved on or the try failed."""
+        if not conversation_id or not _CONVERSATION_RE.fullmatch(str(conversation_id)):
+            return False
+        chats = job.setdefault("conversations", [])
+        if any(c.get("id") == conversation_id for c in chats):
+            return False
+        chats.append({"id": conversation_id, "attempt": job.get("attempts"), "workerId": worker, "at": _now()})
+        del chats[:-_CONVERSATIONS_MAX]
+        _logger.info("design chat | job=%s | attempt=%s | worker=%s | conversation=%s",
+                     job["jobId"], job.get("attempts"), worker, conversation_id)
+        return True
+
+    def note_conversation(self, job_id: str, conversation_id: str | None, worker: str | None = None) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            if self._remember_conversation(job, conversation_id, worker):
+                self._write(job)
+
+    # -- "📥 Lấy lại ảnh": read the image straight from a ChatGPT chat --------
+    def request_refetch(self, job_id: str) -> dict:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] == STATUS_COMPLETED:
+                raise AppError("invalid_job_state", "Design đã có ảnh kết quả.", 409, detail={"status": job["status"]})
+            if job["status"] == STATUS_DRAFT:
+                raise AppError("invalid_job_state", "Design đang tạm dừng / chưa chạy — bấm ▶ Tách trước.", 409,
+                               detail={"status": job["status"]})
+            chats = [c["id"] for c in reversed(job.get("conversations") or [])]
+            if not chats:
+                raise AppError(
+                    "no_conversation",
+                    "Chưa biết đoạn chat ChatGPT nào của Design này (extension < 3.4 hoặc chưa gửi được prompt). "
+                    "Hãy bấm ⚡ / 📤 ngay trong tab ChatGPT, hoặc Giao lại.",
+                    409,
+                )
+            job["refetch"] = {"status": "requested", "requestedAt": _now(), "conversations": chats,
+                              "tries": 0, "error": None}
+            self._event(job, "refetch-requested", None, f"{len(chats)} đoạn chat")
+            _logger.info("design refetch requested | job=%s | status=%s | conversations=%s", job_id, job["status"], chats)
+            self._write(job)
+            return copy.deepcopy(job)
+
+    def pending_refetches(self) -> list[dict]:
+        """Requests an extension should run now (new, or an attempt that never reported back)."""
+        out = []
+        with self._lock:
+            for job in self._jobs.values():
+                ref = job.get("refetch")
+                if not ref or job["status"] == STATUS_COMPLETED:
+                    continue
+                if _age_seconds(ref["requestedAt"]) > REFETCH_TTL_SECONDS:
+                    if ref["status"] in ("requested", "running"):
+                        ref.update(status="failed", error=ref.get("error") or "Hết thời gian lấy lại ảnh")
+                        self._write(job)
+                    continue
+                if ref["status"] == "requested" or (
+                    ref["status"] == "running" and _age_seconds(ref.get("startedAt") or ref["requestedAt"]) > REFETCH_RETRY_SECONDS
+                ):
+                    out.append({"jobId": job["jobId"], "conversations": list(ref["conversations"])})
+        return out
+
+    def refetch_started(self, job_id: str, worker: str | None) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            ref = job.get("refetch")
+            if ref:
+                ref.update(status="running", startedAt=_now(), tries=ref.get("tries", 0) + 1, workerId=worker)
+                _logger.info("design refetch running | job=%s | worker=%s | try %s", job_id, worker, ref["tries"])
+                self._write(job)
+
+    def refetch_failed(self, job_id: str, error: str) -> dict:
+        with self._lock:
+            job = self._get(job_id)
+            ref = job.get("refetch")
+            if ref and job["status"] != STATUS_COMPLETED:
+                ref.update(status="failed", error=str(error)[:300], endedAt=_now())
+                self._event(job, "refetch-failed", ref.get("workerId"), ref["error"])
+                _logger.warning("design refetch failed | job=%s | %s", job_id, ref["error"])
+                self._write(job)
+            return copy.deepcopy(job)
+
+    # -- profiles that went silent ---------------------------------------------
+    def recover_dead_profiles(self, last_seen: dict[str, float], started_at: float, grace: float) -> list[str]:
+        """Designs held by an extension profile that stopped sending heartbeats
+        (Chrome profile closed, web app tab closed, extension removed) go back
+        to the queue after ``grace`` seconds instead of the 5.5 min timeout."""
+        now = time.time()
+        requeued = []
+        with self._lock:
+            for job in self._jobs.values():
+                if job["status"] != STATUS_PROCESSING or not job.get("claimedAt"):
+                    continue
+                worker = job.get("workerId") or ""
+                profile = worker.rsplit("-", 1)[0]
+                seen = last_seen.get(profile, started_at)
+                if now - seen < grace or _age_seconds(job["claimedAt"]) < grace:
+                    continue
+                message = (f"Extension {profile} ngừng báo về {now - seen:.0f}s (profile Chrome / tab Web App "
+                           "bị đóng hoặc extension bị gỡ) → tự giao lại")
+                _logger.warning("design job orphaned | job=%s | worker=%s | %s", job["jobId"], worker, message)
+                job.pop("stage", None)
+                job.pop("missingSince", None)
+                self._requeue_or_fail(job, message, worker)
+                self._write(job)
+                requeued.append(job["jobId"])
+        return requeued
+
+    def queue_positions(self) -> dict[str, int]:
+        """1-based place of every PENDING design in the ChatGPT queue (claim order)."""
+        with self._lock:
+            pending = sorted((j for j in self._jobs.values() if j["status"] == STATUS_PENDING),
+                             key=lambda j: (j["createdAt"], j.get("index", 0)))
+            return {j["jobId"]: n for n, j in enumerate(pending, 1)}
+
+    def note_stage(self, job_id: str, name: str) -> None:
+        """A server-side step (tách nền, phóng 4×...) started / ended."""
+        with self._lock:
+            job = self._get(job_id)
+            self._enter_stage(job, name, None, source="server")
+            self._write(job)
+
+    def requeue_manual(self, job_id: str) -> dict:
+        """"Giao lại" from the page: a design stuck in ChatGPT goes back to the
+        queue for another try (a late image from the old tab is still accepted
+        until the new try completes)."""
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] != STATUS_PROCESSING:
+                raise AppError("invalid_job_state", f"Chỉ giao lại được Design đang tách (đang là {job['status']}).",
+                               409, detail={"status": job["status"]})
+            stage = (job.get("stage") or {}).get("name") or "?"
+            message = (f"Người dùng giao lại sau {_age_seconds(job['claimedAt']):.0f}s "
+                       f"(tab {job.get('workerId') or '?'} dừng ở bước \"{stage}\")")
+            job["status"] = STATUS_PENDING
+            job["workerId"] = None
+            job["lastError"] = message
+            job["queuedAt"] = job["updatedAt"] = _now()
+            job.pop("stage", None)
+            job.pop("missingSince", None)
+            self._event(job, "manual-requeue", None, message)
+            _logger.info("design job requeued by user | job=%s | %s", job_id, message)
+            self._write(job)
+            return copy.deepcopy(job)
+
     def recover_stale(self) -> list[str]:
         """PROCESSING longer than the timeout (tab closed, browser asleep...):
         back to PENDING for another tab, or FAILED after the last retry."""
@@ -874,12 +1552,33 @@ class DesignJobStore:
             job = self._get(job_id)
             self._assert_qa_owner(job, worker_id)
             qa = job["qa"]
-            qa.update(status=QA_DONE, result=normalize_qa_result(result), error=None,
+            qa.update(status=QA_DONE, result=normalize_qa_result(result, qa.get("checks")), error=None,
                       doneAt=_now(), doneBy=worker_id)
+            self._qa_log_file(job, {"raw": result, "result": qa["result"]})
             job["updatedAt"] = _now()
             self._event(job, f"qa-{qa['result']['verdict'].lower()} ({qa['result']['score']})", worker_id)
             self._write(job)
             return copy.deepcopy(job)
+
+    def attach_qa_checks(self, job_id: str, checks: dict) -> None:
+        """The server's technical checks of the design being graded (told to
+        Gemini, and part of the PASS rule)."""
+        with self._lock:
+            job = self._get(job_id)
+            if job.get("qa"):
+                job["qa"]["checks"] = checks
+                self._write(job)
+
+    def _qa_log_file(self, job: dict, data: dict) -> None:
+        """One JSON file per graded try, next to the job, for review."""
+        qa = job.get("qa") or {}
+        name = f"qa_run{job.get('run', 1)}_try{qa.get('attempts', 0)}.json"
+        try:
+            (self._job_dir(job["jobId"]) / name).write_text(
+                json.dumps({"at": _now(), "print": job.get("print"), "promptMode": job.get("promptMode"), **data},
+                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     def fail_qa(self, job_id: str, worker_id: str | None, message: str, retry: bool = True) -> dict:
         with self._lock:
@@ -968,6 +1667,9 @@ class DesignJobStore:
                     batch["runsDoneAt"] = _now()
                     for job in todo:
                         self._keep_best_attempt(job, batch)
+                        result = (job.get("qa") or {}).get("result")
+                        if result and result.get("verdict") != "PASS":
+                            result["decision"] = "FAIL"  # runs used up: kept as a warning, not print-ready
                         self._write(job)
                 self._write_batch(batch)
         return redone
@@ -976,11 +1678,14 @@ class DesignJobStore:
     def _run_over(batch: dict, jobs: list[dict]) -> bool:
         if not jobs:
             return False
+        started = [j for j in jobs if j["status"] != STATUS_DRAFT]  # not started yet: not in the run
+        if not started:
+            return False
         if len(jobs) < batch.get("total", 0):
             newest = max(j.get("createdAt") or _now() for j in jobs)
             if _age_seconds(newest) < UPLOAD_SETTLE_SECONDS:
                 return False  # photos are still being uploaded
-        return all(_run_settled(j) for j in jobs)
+        return all(_run_settled(j) for j in started)
 
     def _keep_best_attempt(self, job: dict, batch: dict) -> None:
         """After the last run: the attempt with the best QA score stays (the

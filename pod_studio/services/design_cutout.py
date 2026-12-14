@@ -92,6 +92,7 @@ class DesignCutoutResult:
     chroma_key: str | None = None
     chroma_fallback: bool = False
     spill_pixels_cleaned: int = 0
+    pinholes_filled: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

@@ -79,8 +79,14 @@ class Settings(BaseSettings):
     # queue (PENDING) for another tab, at most ``design_job_max_retries``
     # times; then it is FAILED. The extension gives up on a job a little
     # earlier (175 s) and reports it, so this only catches dead tabs.
-    design_job_timeout_seconds: int = 180
+    design_job_timeout_seconds: int = 330  # two ChatGPT messages: tailored prompt, then the image
     design_job_max_retries: int = 2
+    # A design an extension (≥ 3.3) no longer lists in its heartbeat goes back
+    # to the queue after this long (its tab moved on / reloaded): no 5.5 min wait.
+    # An extension profile silent this long (Chrome profile / web app tab
+    # closed, extension removed): the designs it held go back to the queue.
+    design_dead_profile_seconds: int = 60
+    design_orphan_grace_seconds: int = 30
     # Background removal + post-processing of finished designs running at
     # the same time (limits RAM when many results arrive together).
     design_processing_workers: int = 2

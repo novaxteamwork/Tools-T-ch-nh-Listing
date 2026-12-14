@@ -69,6 +69,7 @@
     sendReady: 30000,     // the 1500 px photo uploads in a few seconds
     sent: 10000,
     autoResult: 135000,   // wait for ChatGPT's image after sending
+    tailored: 120000,     // Prompt 2, stage A: wait for the JSON spec + tailored_prompt
     manualGrace: 20000,   // extra time to press ⚡ once the buttons are shown
   };
   // ChatGPT's "too many requests / limit reached" messages.
@@ -86,6 +87,8 @@
   const SCAN_MS = 1500;            // how often the page is scanned for the result
   const TEXT_ONLY_AFTER_MS = 60000;
   const TEXT_STABLE_MS = 20000;
+  const API_AFTER_MS = 25000;      // from then on, the chat data is checked when the page shows nothing
+  const API_EVERY_MS = 8000;
 
   const VERSION = chrome.runtime.getManifest ? chrome.runtime.getManifest().version : "?";
   const t0 = Date.now();
@@ -173,7 +176,87 @@
   function progress(step) {
     log(`[bước] ${step}`);
     statusBar.step(step);
-    chrome.runtime.sendMessage({ type: "POD_JOB_PROGRESS", jobId: currentJobId, step }).catch(() => {});
+    chrome.runtime.sendMessage({
+      type: "POD_JOB_PROGRESS", jobId: currentJobId, step, conversationId: conversationId(),
+    }).catch(() => {});
+  }
+
+  // ---- ChatGPT's own data API (fallback when the page does not show the image) ----
+  // A ChatGPT tab in the background may not render the finished image into
+  // the page for minutes (hidden tabs: no animation frames, lazy rendering),
+  // so the DOM scan sees nothing although the image exists. The chat itself
+  // (/backend-api/conversation/<id>) already lists it: read it from there,
+  // same origin, with the page's own login. Read-only: nothing is generated.
+  const conversationId = () => (location.pathname.match(/\/c\/([A-Za-z0-9-]{8,64})/) || [])[1] || null;
+  let session = { token: null, at: 0 };
+  async function chatToken() {
+    if (session.token && Date.now() - session.at < 5 * 60000) return session.token;
+    const res = await fetch("/api/auth/session", { credentials: "include" });
+    if (!res.ok) throw new Error(`/api/auth/session → HTTP ${res.status}`);
+    const data = await res.json().catch(() => ({}));
+    if (!data.accessToken) throw new Error("ChatGPT chưa đăng nhập (không có accessToken)");
+    session = { token: data.accessToken, at: Date.now() };
+    return session.token;
+  }
+  async function backend(path) {
+    const res = await fetch(path, {
+      credentials: "include",
+      headers: { Authorization: `Bearer ${await chatToken()}` },
+    });
+    if (res.status === 401) session = { token: null, at: 0 };
+    if (!res.ok) throw new Error(`${path.split("?")[0]} → HTTP ${res.status}`);
+    return res.json();
+  }
+  // Finished images ChatGPT made in a chat (never the user's uploads), oldest first.
+  function generatedAssets(conversation, sinceSec) {
+    const found = [];
+    for (const node of Object.values((conversation && conversation.mapping) || {})) {
+      const m = node && node.message;
+      const role = m && m.author && m.author.role;
+      if (!m || role === "user" || role === "system") continue;
+      if (sinceSec && m.create_time && m.create_time < sinceSec) continue;
+      for (const part of (m.content && m.content.parts) || []) {
+        if (!part || typeof part !== "object" || part.content_type !== "image_asset_pointer" || !part.asset_pointer) continue;
+        found.push({
+          pointer: part.asset_pointer, w: part.width || 0, h: part.height || 0, at: m.create_time || 0,
+          done: !m.status || m.status === "finished_successfully",
+        });
+      }
+    }
+    return found.sort((a, b) => a.at - b.at);
+  }
+  async function assetUrl(pointer, convId) {
+    const fileId = String(pointer).replace(/^[a-z-]+:\/\//i, "");
+    const tries = [
+      `/backend-api/files/download/${encodeURIComponent(fileId)}?conversation_id=${encodeURIComponent(convId)}&inline=false`,
+      `/backend-api/files/${encodeURIComponent(fileId)}/download`,
+    ];
+    let lastErr = null;
+    for (const path of tries) {
+      try {
+        const data = await backend(path);
+        if (data && data.download_url) return data.download_url;
+        lastErr = new Error(`${path.split("?")[0]}: không có download_url (${(data && data.status) || "?"})`);
+      } catch (err) { lastErr = err; }
+    }
+    throw lastErr || new Error("không lấy được link tải ảnh");
+  }
+  // The newest finished generated image of a chat → { dataUrl } or { imageUrl }; null if none yet.
+  async function imageFromChat(convId, sinceSec = 0) {
+    const conversation = await backend(`/backend-api/conversation/${encodeURIComponent(convId)}`);
+    const assets = generatedAssets(conversation, sinceSec);
+    // Only the newest image counts: an older one in the same chat is not this design's result.
+    const best = assets[assets.length - 1];
+    if (!best || !best.done) return { found: false, total: assets.length };
+    const url = await assetUrl(best.pointer, convId);
+    let payload;
+    try {
+      payload = { dataUrl: await readAsDataUrl(url) };
+    } catch (err) {
+      log(`đọc trực tiếp ảnh API lỗi (${err.message}) → nhờ background tải`);
+      payload = { imageUrl: url };
+    }
+    return { found: true, payload, asset: best, total: assets.length };
   }
 
   // Status bar at the top of the tab: which step the extension is on, or
@@ -858,6 +941,9 @@
       let lastText = "";
       let lastTextChange = Date.now();
       let lastLog = 0;
+      let apiBusy = false;
+      let apiLast = 0;
+      let apiNote = "";
 
       const badge = createBadge();
       const picker = createManualPicker((img) => finish(null, { img, how: "manual" }));
@@ -879,7 +965,38 @@
         return `ảnh mới trên trang: ${images.length} (lớn & đã tải: ${big.length})` +
           (images.length ? ` [${images.slice(-4).map(describeImg).join(" | ")}]` : "") +
           `, nút Stop=${queryAll(STOP_BUTTONS).some(isVisible)}` +
+          `, tab ${document.visibilityState === "visible" ? "đang hiện" : "chạy nền (ẩn)"}` +
+          `, chat ${conversationId() || "?"}` +
+          (apiNote ? `, API: ${apiNote}` : "") +
           (lastUpload ? `, ảnh gốc ${lastUpload.w}x${lastUpload.h} (bị loại)` : "");
+      }
+
+      // Fallback: ask ChatGPT's data API whether the chat already holds the image.
+      async function tryApi(now, final = false) {
+        if (apiBusy || finished) return;
+        const convId = conversationId();
+        if (!convId) { apiNote = "chưa có mã chat (/c/…)"; return; }
+        apiBusy = true;
+        apiLast = now;
+        try {
+          const got = await imageFromChat(convId, Math.floor(sentAt / 1000) - 5);
+          if (got.found && !finished) {
+            const elapsed = Math.round((Date.now() - sentAt) / 1000);
+            log(`API ChatGPT: đã có ảnh ${got.asset.w}x${got.asset.h} trong chat ${convId} (${elapsed}s) — trang chưa hiện ảnh`);
+            progress(`Đã thấy ảnh trên ChatGPT (qua API, ${elapsed}s) → đang tải ảnh về`);
+            return finish(null, { payload: got.payload, how: "api", note: `${got.asset.w}x${got.asset.h} ${got.asset.pointer}` });
+          }
+          apiNote = got.total ? `${got.total} ảnh đang tạo` : "chưa có ảnh";
+        } catch (err) {
+          apiNote = `lỗi ${err.message}`;
+          log(`API ChatGPT lỗi: ${err.message}`);
+        } finally {
+          apiBusy = false;
+        }
+        if (final && !finished) {
+          finish(new Error(`Hết thời gian chờ ảnh kết quả từ ChatGPT (${Math.round((Date.now() - sentAt) / 1000)}s). ` +
+            diagnostics(newPageImages(known, sentAt))));
+        }
       }
 
       function check() {
@@ -907,17 +1024,21 @@
             log(`ảnh ứng viên: ${describeImg(best)}`);
           } else if (now - candidate.since >= STABLE_MS) {
             log(`ảnh đã tạo xong (${elapsed}s): ${describeImg(best)}`);
+            progress(`Đã thấy ảnh trên ChatGPT (${elapsed}s) → đang tải ảnh về`);
             return finish(null, { img: best, how: "auto" });
           }
         } else {
           candidate = { img: null, src: "", since: 0 };
+          // Nothing finished on the page yet: from API_AFTER_MS, look in the chat data.
+          if (now - sentAt >= API_AFTER_MS && now - apiLast >= API_EVERY_MS) tryApi(now);
         }
 
         if (!fallbackShown && now - sentAt >= FALLBACK_AFTER_MS) {
           fallbackShown = true;
           deadline += TIMEOUTS.manualGrace;
           log(`sau ${elapsed}s chưa tự lấy được ảnh → hiện nút ⚡. ${diagnostics(images)}`);
-          progress("Chưa tự lấy được ảnh — có thể bấm nút ⚡ / 📤 trong tab ChatGPT");
+          progress(`Chưa thấy ảnh trên trang sau ${elapsed}s (${images.length} ảnh mới, ` +
+            `tab ${document.visibilityState === "visible" ? "hiện" : "ẩn"}) → vẫn dò qua API; có thể bấm ⚡ / 📤`);
         }
         if (fallbackShown) {
           picker.update(images.filter((img) => isVisible(img) && img.naturalWidth > 100));
@@ -944,7 +1065,11 @@
           log(`đang chờ ảnh (${elapsed}s) — ${diagnostics(images)}`);
         }
         if (now > deadline) {
-          finish(new Error(`Hết thời gian chờ ảnh kết quả từ ChatGPT (${elapsed}s). ${diagnostics(images)}`));
+          // Last chance: the chat data, then give up (tryApi reports the timeout).
+          if (!apiBusy) {
+            deadline = Infinity;
+            tryApi(now, true);
+          }
         }
       }
 
@@ -984,8 +1109,42 @@
       file = null;
     }
     editor = freshEditor() || editor;
+    let prompt = job.prompt;
+    if (job.analysisPrompt && job.imagePromptTemplate) {
+      // Prompt 2 — stage A: ChatGPT studies this mockup → JSON spec → tailored_prompt.
+      progress("Chặng A: ChatGPT phân tích mockup → JSON đặc tả → prompt riêng...");
+      await typePrompt(editor, job.analysisPrompt);
+      const turnsBefore = assistantTurns().length;
+      await send(editor);
+      const reply = await waitForTailoredReply(turnsBefore, Date.now());
+      const local = parseAnalysis(reply);
+      // The web app parses and stores it (JSON spec + tailored_prompt, for review); its
+      // reading wins, the local one is the fallback when the web app cannot be reached.
+      let tailored = null;
+      try {
+        const saved = await chrome.runtime.sendMessage({
+          type: "POD_TAILORED_PROMPT", jobId: job.jobId, reply: reply.slice(0, 60000),
+          tailoredPrompt: local.tailored, spec: local.spec,
+        });
+        tailored = saved && saved.tailoredPrompt;
+        if (!tailored) log(`web app không lưu được prompt riêng: ${(saved && saved.error) || "?"}`);
+      } catch (err) {
+        log(`không gửi được prompt riêng về web app: ${err.message}`);
+      }
+      tailored = tailored || local.tailored;
+      if (!tailored) {
+        throw new Error(`ChatGPT không viết được prompt riêng cho ảnh: "${reply.replace(/\s+/g, " ").slice(0, 200)}"`);
+      }
+      log(`tailored_prompt (${tailored.length} ký tự, JSON đặc tả: ${local.spec ? "có" : "không"}):\n${tailored}`);
+      prompt = job.imagePromptTemplate.split(job.tailoredPlaceholder || "{{TAILORED_IMAGE_PROMPT}}").join(tailored);
+      // Stage B, same chat (the photo is already in it): draw from the locked specification.
+      progress("Chặng B: ChatGPT tạo Design theo prompt riêng...");
+      editor = await waitComposerReady();
+      editor = freshEditor() || editor;
+      clearEditor(editor);
+    }
     progress("Đang điền prompt...");
-    await typePrompt(editor, job.prompt);
+    await typePrompt(editor, prompt);
 
     const known = snapshotImages();
     echoSrcs = new Set();
@@ -997,12 +1156,98 @@
     await send(editor);
     const sentAt = Date.now();
 
-    progress("Đang chờ kết quả...");
-    const { img, how } = await waitForResultImage(known, sentAt, initialTurns);
-    progress(how === "manual" ? "Đã nhận ảnh (bấm tay)" : "Đã có ảnh kết quả");
+    progress(`Đã gửi prompt (chat ${conversationId() || "mới"}) → đang chờ ảnh...`);
+    const { img, how, payload, note } = await waitForResultImage(known, sentAt, initialTurns);
+    if (payload) {
+      statusBar.done("Đã lấy ảnh kết quả qua API ChatGPT, đang gửi về Web...");
+      log(`lấy ảnh (${how}): ${note || ""}`);
+      progress("Đang tải ảnh về Web App (qua API ChatGPT)...");
+      return payload;
+    }
+    progress(how === "manual" ? "Đã nhận ảnh (bấm tay) → đang tải ảnh về Web App" : "Đang tải ảnh về Web App...");
     statusBar.done("Đã bắt được ảnh kết quả từ ChatGPT, đang gửi về Web...");
     log(`lấy ảnh (${how}): ${describeImg(img)} — URL: ${imgSrc(img).slice(0, 120)}`);
     return imagePayload(img);
+  }
+
+  // ---- stage 1: the tailored_image_prompt ------------------------------------
+  const TAILORED_RE = /<<<\s*TAILORED_IMAGE_PROMPT\s*([\s\S]*?)\s*TAILORED_IMAGE_PROMPT\s*>>>/;
+  function extractTailored(reply) {
+    const m = TAILORED_RE.exec(reply || "");
+    const text = m ? m[1].trim() : "";
+    return text && !text.includes("(the tailored_image_prompt)") ? text.slice(0, 6000) : null;
+  }
+
+  // Stage-A reply → { spec, tailored }. ChatGPT shows the ```json block as a
+  // code box (the fences are not in innerText, a "json" / "Copy code" label
+  // is), so the object is read from the first "{" to the last "}".
+  function parseAnalysis(reply) {
+    const text = reply || "";
+    let spec = null;
+    const a = text.indexOf("{");
+    const b = text.lastIndexOf("}");
+    if (a >= 0 && b > a) {
+      const raw = text.slice(a, b + 1);
+      for (const attempt of [raw, raw.replace(/,\s*([}\]])/g, "$1")]) {
+        try {
+          const data = JSON.parse(attempt);
+          if (data && typeof data === "object" && !Array.isArray(data)) { spec = data; break; }
+        } catch (_) { /* not complete JSON yet */ }
+      }
+    }
+    let tailored = null;
+    if (spec && typeof spec.tailored_prompt === "string" && spec.tailored_prompt.trim()) {
+      tailored = spec.tailored_prompt.trim();
+      delete spec.tailored_prompt;
+    }
+    tailored = tailored || extractTailored(text);
+    if (!tailored && !spec && text.trim().length >= 200) tailored = text.trim();
+    return { spec, tailored: tailored ? tailored.slice(0, 6000) : null };
+  }
+  const analysisComplete = (text) => { const r = parseAnalysis(text); return !!(r.spec && r.tailored) || !!extractTailored(text); };
+
+  // ChatGPT's text answer to the analysis message: done when the closing
+  // marker is there and the answer stopped changing (or, without markers,
+  // when it has been still for a while).
+  function waitForTailoredReply(initialTurns, sentAt) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let lastText = "";
+      let lastChange = Date.now();
+      const finish = (err, value) => {
+        if (done) return;
+        done = true;
+        clearInterval(interval);
+        tickListeners.delete(check);
+        err ? reject(err) : resolve(value);
+      };
+      function check() {
+        if (done) return;
+        const now = Date.now();
+        const limited = rateLimitMessage();
+        if (limited) {
+          const err = new Error(`ChatGPT giới hạn tốc độ: "${limited}"`);
+          err.rateLimited = true;
+          return finish(err);
+        }
+        const turns = assistantTurns();
+        const turn = turns.length > initialTurns ? turns[turns.length - 1] : null;
+        const text = turn ? (turn.innerText || "").trim() : "";
+        if (text !== lastText) { lastText = text; lastChange = now; }
+        const streaming = queryAll(STOP_BUTTONS).some(isVisible);
+        const still = now - lastChange;
+        if (text && !streaming && analysisComplete(text) && still >= 1500) return finish(null, text);
+        if (text && !streaming && still >= 10000) return finish(null, text);
+        statusBar.step(`Chặng A: ChatGPT đang phân tích mockup (${Math.round((now - sentAt) / 1000)}s)...`);
+        if (now - sentAt > TIMEOUTS.tailored) {
+          return text ? finish(null, text)
+            : finish(new Error(`Hết ${TIMEOUTS.tailored / 1000}s chờ ChatGPT viết prompt riêng cho ảnh`));
+        }
+      }
+      const interval = setInterval(check, SCAN_MS);
+      tickListeners.add(check);
+      check();
+    });
   }
 
   // Every element matching ``selectors``, also inside shadow roots.
@@ -1042,6 +1287,27 @@
         .catch((err) => sendResponse({ error: err.message }));
       return true;
     }
+    // "📥 Lấy lại ảnh" from the web app: the newest finished image of one of
+    // the chats a design ran in (newest chat first). Read-only.
+    if (msg?.type === "POD_REFETCH") {
+      (async () => {
+        const errors = [];
+        for (const convId of msg.conversations || []) {
+          try {
+            const got = await imageFromChat(convId);
+            if (got.found) {
+              log(`lấy lại ảnh job ${msg.jobId}: chat ${convId} có ảnh ${got.asset.w}x${got.asset.h}`);
+              return sendResponse({ ...got.payload, conversationId: convId });
+            }
+            errors.push(`chat ${convId.slice(0, 8)}…: ${got.total ? "ảnh chưa tạo xong" : "không có ảnh"}`);
+          } catch (err) {
+            errors.push(`chat ${convId.slice(0, 8)}…: ${err.message}`);
+          }
+        }
+        sendResponse({ error: errors.join("; ") || "không có đoạn chat nào" });
+      })();
+      return true;
+    }
     if (msg?.type !== "POD_RUN_JOB") return;
     if (running) {
       log(`từ chối job ${msg.job?.jobId}: đang chạy job khác`);
@@ -1058,7 +1324,7 @@
       .then((result) => {
         log(`gửi kết quả job ${jobId} cho background`);
         statusBar.done(`đã gửi ảnh job ${jobId.slice(0, 8)}… về Web App`);
-        return chrome.runtime.sendMessage({ type: "POD_JOB_RESULT", jobId, ...result });
+        return chrome.runtime.sendMessage({ type: "POD_JOB_RESULT", jobId, workerId: job.workerId, ...result });
       })
       .catch((err) => {
         log(`job ${jobId} lỗi: ${err.message || err}`);
@@ -1077,6 +1343,8 @@
       snapshotImages,
       setUploads: (list) => { uploads = list; },
       attachImage, waitComposerReady, freshEditor, attachmentSigns,
+      extractTailored, parseAnalysis, waitForTailoredReply, assistantTurns,
+      generatedAssets, imageFromChat, waitForResultImage, conversationId,
     });
   }
 

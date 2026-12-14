@@ -64,7 +64,7 @@
     sendReady: 15000,
     resend: 3000,       // no user message 3 s after Send → click Send once more
     sent: 6000,
-    answer: 35000,      // per answer (first + follow-up)
+    answer: 75000,      // per answer (first + follow-up): the strict QA JSON lists every defect
   };
   const STABLE_MS = 1500;           // a finished answer stays unchanged this long
   // Without Gemini's "finished" buttons: a prose answer must stay unchanged
@@ -308,7 +308,15 @@
   // click → click Send once more, then Enter as the last resort.
   async function send(editor, expectPreviews = 0, prompt = null) {
     const usersBefore = queryAll(SEL.userQuery).length;
-    const sent = () => queryAll(SEL.userQuery).length > usersBefore;
+    const responsesBefore = queryAll(SEL.response).length;
+    const previewsBefore = countPreviews();
+    // Sent = the message shows in the chat, Gemini started answering (Stop
+    // button / a new answer), or the box was emptied and the thumbnails left
+    // it (a hidden tab may not render the message yet). Never click Send
+    // again once one of these is true: that would send the pair twice.
+    const sent = () => queryAll(SEL.userQuery).length > usersBefore ||
+      queryAll(SEL.response).length > responsesBefore || !!query(SEL.stopButton) ||
+      (!squash(boxText(editor)) && (previewsBefore === 0 || countPreviews() < previewsBefore));
     let btn = await waitFor(() => (countPreviews() >= expectPreviews && !uploadBusy() && previewsLoaded()
       ? sendButtonReady() : null), { timeout: TIMEOUTS.sendReady, label: `nút Gửi sẵn sàng (${expectPreviews} ảnh tải xong)` });
     await sleep(300);
@@ -395,6 +403,7 @@
 
   function waitForAnswer(responsesBefore) {
     let lastText = null;
+    let lastStallLog = 0;
     let changedAt = Date.now();
     return waitFor(() => {
       const limited = rateLimitMessage();
@@ -413,12 +422,21 @@
       if (stableFor < STABLE_MS) return null;
       const json = extractJson(text);
       const open = jsonStillOpen(text);
-      if (responseFinished(last) && (!open || stableFor >= NO_JSON_STABLE_MS)) return { text, json };
-      if (json && !open) return { text, json };
-      if (!open && stableFor >= NO_JSON_STABLE_MS) return { text, json: null };
-      if (open && stableFor >= 2 * NO_JSON_STABLE_MS) return { text, json: null }; // stuck mid-JSON
+      // A JSON still open ('{ "score":') is Gemini still writing — or a hidden
+      // tab that stopped rendering it: never taken, wait (the QA window
+      // rotation shows this tab) until the answer timeout.
+      if (open) {
+        if (stableFor >= 6000 && Date.now() - lastStallLog >= 10000) {
+          lastStallLog = Date.now();
+          log(`câu trả lời dừng ở JSON chưa đóng ${Math.round(stableFor / 1000)}s (tab ${document.visibilityState === "visible" ? "đang hiện" : "bị ẩn"}, ${text.length} ký tự) → chờ tiếp`);
+          progress(`Gemini đang viết JSON (dừng ${Math.round(stableFor / 1000)}s, tab ${document.visibilityState === "visible" ? "hiện" : "ẩn"})...`);
+        }
+        return null;
+      }
+      if (json) return { text, json };
+      if (responseFinished(last) || stableFor >= NO_JSON_STABLE_MS) return { text, json: null };
       return null;
-    }, { timeout: TIMEOUTS.answer, label: "câu trả lời của Gemini" });
+    }, { timeout: TIMEOUTS.answer, label: `câu trả lời của Gemini (tab ${document.visibilityState === "visible" ? "đang hiện" : "bị ẩn — để cửa sổ POD QA hiện trên màn hình"})` });
   }
 
   // ---- one QA pair -------------------------------------------------------------
@@ -508,5 +526,7 @@
       runQa(job);
     }
   });
+  // Test harness only (jsdom): pages cannot set this — content scripts run in an isolated world.
+  if (typeof window.__POD_TEST_HOOK__ === "function") window.__POD_TEST_HOOK__({ waitForAnswer, send, extractJson });
   log(`sẵn sàng (v${VERSION})`);
 })();

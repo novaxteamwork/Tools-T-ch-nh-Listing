@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "POD Extractor – ChatGPT Worker",
-  "version": "3.0.0",
+  "version": "3.5.0",
   "description": "POD Design Extractor: tab ChatGPT tách Design hàng loạt, tab Gemini chấm điểm QA, gửi kết quả về Web App.",
   "action": {
     "default_title": "POD ChatGPT Worker",
