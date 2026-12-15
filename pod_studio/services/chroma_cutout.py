@@ -108,6 +108,33 @@ def pick_chroma_key(photo: Path) -> str:
     return CHROMA_MAGENTA
 
 
+KEY_HUE_TINT = 12           # photo pixels this far into the key's hue (magenta: min(R, B) - G) ...
+KEY_HUE_BALANCE = 40       # ... with balanced key channels (pink / orchid, not red / violet)
+KEY_HUE_MAX_SHARE = 0.005  # below 0.5 % of the print: the artwork has no colour of the key's hue
+
+
+def key_hue_share(photo: Path, key: str) -> float:
+    """Share of the shirt photo's central pixels whose colour is of the key's
+    own hue (magenta key: pinks with R ≈ B > G; green key: greens). Below
+    ``KEY_HUE_MAX_SHARE`` every key-tinted area of ChatGPT's result is spill:
+    the print has nothing of that hue (measured on 80 jobs: magenta-key
+    photos 0 - 0.34 %, photos of pink designs 3.6 - 27.6 %)."""
+    rgb_key = np.array([int(key[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float32)
+    with Image.open(photo) as im:
+        im = im.convert("RGB")
+        im.thumbnail((300, 300))
+        rgb = np.asarray(im).astype(np.float32)
+    h, w, _ = rgb.shape
+    centre = rgb[int(h * 0.15): int(h * 0.85), int(w * 0.15): int(w * 0.85)]
+    high = rgb_key >= rgb_key.max() * 0.6
+    tint = _keyness(centre, high)
+    hue = tint >= KEY_HUE_TINT
+    if high.sum() > 1:
+        hi = centre[..., high]
+        hue &= (hi.max(axis=-1) - hi.min(axis=-1)) <= tint + KEY_HUE_BALANCE
+    return float(hue.mean()) if hue.size else 1.0
+
+
 def _keyness(rgb: np.ndarray, high: np.ndarray) -> np.ndarray:
     """How far the key's dominant channels stand above the others (0 or less:
     no key colour in the pixel)."""

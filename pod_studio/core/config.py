@@ -101,6 +101,26 @@ class Settings(BaseSettings):
     upscale_threads: int = 0
     upscale_prewarm: bool = True
 
+    # Bài học chung (services/shared_lessons.py): lỗi Gemini QA lặp lại nhiều
+    # trong cửa sổ trượt ``lessons_window`` lượt chấm gần nhất (>= ``lessons_threshold``
+    # lượt có lỗi nhóm đó) → câu nhắc viết sẵn của nhóm được gắn vào prompt
+    # lượt đầu của design mới; tối đa ``lessons_max_active`` câu. Chỉ đếm lỗi có
+    # mức độ trong ``lessons_count_severities``. Bật/tắt và chỉnh lại trên Web.
+    lessons_enabled: bool = True
+    lessons_window: int = 50
+    lessons_threshold: int = 5
+    lessons_max_active: int = 5
+    lessons_count_severities: tuple[str, ...] = ("critical", "major")
+
+    # Luồng 2 (services/flow2_preprocess.py): ảnh được cắt đúng vùng design,
+    # phóng to (cạnh dài ``flow2_target_side``), làm nét rồi mới gửi ChatGPT;
+    # lô Luồng 2 chạy tối đa ``flow2_max_runs`` lượt (1 chính + 1 chạy lại).
+    flow2_max_runs: int = 2
+    flow2_target_side: int = 2048
+    flow2_crop_padding: float = 0.08
+    flow2_sharpen_percent: int = 120
+    flow2_jpeg_quality: int = 92
+
     storage_dir: Path = Field(default=BASE_DIR / "storage")
     frontend_dir: Path = Field(default=BASE_DIR / "frontend")
 
@@ -157,6 +177,10 @@ class Settings(BaseSettings):
     @property
     def batches_dir(self) -> Path:
         return self.storage_dir / "batches"
+
+    @property
+    def lessons_file(self) -> Path:
+        return self.storage_dir / "lessons" / "shared_lessons.json"
 
     @property
     def max_upload_bytes(self) -> int:

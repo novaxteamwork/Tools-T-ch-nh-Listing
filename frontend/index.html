@@ -88,10 +88,25 @@
             </div>
             <label class="flex items-center gap-2 sm:col-span-2">
               <input id="qa-auto-retry" type="checkbox" checked disabled class="h-4 w-4 accent-emerald-600" />
-              Ảnh QA chưa đạt (≤ 90 điểm) → tự tách lại sau mỗi lượt, tối đa 3 lượt chạy (luôn bật)
+              Ảnh QA chưa đạt (≤ 90 điểm) → tự tách lại sau mỗi lượt, tối đa 3 lượt chạy — Luồng 2: tối đa 2 lượt (luôn bật)
             </label>
           </div>
         </details>
+
+        <!-- Luồng xử lý: chọn lúc tải ảnh lên, áp dụng cho cả lô -->
+        <div class="mb-3 rounded-xl border border-slate-200 p-3 text-sm">
+          <p class="mb-2 text-xs font-medium text-slate-600">Luồng xử lý (áp dụng cho cả lô ảnh tải lên)</p>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 p-2 has-[:checked]:border-emerald-500 has-[:checked]:bg-emerald-50">
+              <input type="radio" name="flow" value="1" checked class="mt-0.5 accent-emerald-600" />
+              <span><b>Luồng 1</b> (mặc định) — gửi ảnh mẫu như cũ, tối đa 3 lượt chạy.</span>
+            </label>
+            <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 p-2 has-[:checked]:border-violet-500 has-[:checked]:bg-violet-50">
+              <input type="radio" name="flow" value="2" class="mt-0.5 accent-violet-600" />
+              <span><b>Luồng 2</b> — cắt đúng vùng design, phóng to &amp; làm nét trước khi gửi ChatGPT; tối đa <b>2 lượt</b> (1 chính + 1 chạy lại).</span>
+            </label>
+          </div>
+        </div>
 
         <button id="batch-start" type="button" disabled
                 class="w-full rounded-xl bg-emerald-600 px-6 py-3 font-semibold text-white transition enabled:hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300">
@@ -166,6 +181,32 @@
           <div id="batch-grid" class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3"></div>
         </div>
       </section>
+
+      <!-- Bài học chung: lỗi Gemini QA lặp lại → câu nhắc viết sẵn trong prompt lượt đầu của design mới -->
+      <details id="lessons-panel" class="mt-6 rounded-xl border border-amber-200 text-sm">
+        <summary class="cursor-pointer select-none px-4 py-2.5 font-medium text-amber-900">📚 Bài học chung (rút kinh nghiệm từ Gemini QA) <span id="lessons-summary" class="font-normal text-slate-500"></span></summary>
+        <div class="space-y-3 border-t border-amber-200 p-4">
+          <p class="text-xs text-slate-500">Sau mỗi lượt Gemini chấm, lỗi được cộng dồn theo nhóm. Nhóm nào lặp lại ≥ <b>ngưỡng</b> lần trong <b>N</b> lượt chấm gần nhất thì câu nhắc viết sẵn của nhóm đó được gắn vào prompt <b>lượt đầu</b> của design mới (không chép nhận xét riêng của từng ảnh). Lỗi hết lặp lại → câu nhắc tự rút ra. Lượt tách lại vẫn nhận đúng nhận xét của Gemini cho chính design đó như cũ.</p>
+          <div class="flex flex-wrap items-end gap-3 text-xs">
+            <label class="flex items-center gap-2 font-medium"><input id="lessons-enabled" type="checkbox" class="h-4 w-4 accent-amber-600" /> Bật bài học chung</label>
+            <label>Cửa sổ N lượt <input id="lessons-window" type="number" min="5" max="500" class="ml-1 w-16 rounded border border-slate-300 px-2 py-1" /></label>
+            <label>Ngưỡng lặp ≥ <input id="lessons-threshold" type="number" min="1" max="500" class="ml-1 w-14 rounded border border-slate-300 px-2 py-1" /></label>
+            <label>Tối đa <input id="lessons-max" type="number" min="1" max="7" class="ml-1 w-12 rounded border border-slate-300 px-2 py-1" /> câu</label>
+            <button id="lessons-save" type="button" class="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700">Lưu</button>
+            <span id="lessons-msg" class="text-slate-500"></span>
+          </div>
+          <div class="grid gap-2 sm:grid-cols-2 text-xs">
+            <div class="rounded-lg bg-slate-50 p-2"><b>QA lượt đầu — chưa có bài học:</b> <span id="lessons-without"></span></div>
+            <div class="rounded-lg bg-amber-50 p-2"><b>QA lượt đầu — có bài học:</b> <span id="lessons-with"></span></div>
+          </div>
+          <table class="w-full text-xs">
+            <thead><tr class="text-left text-slate-500"><th class="py-1">Nhóm lỗi</th><th>Lặp trong cửa sổ</th><th>Trạng thái</th><th>Chế độ</th><th>QA lượt đầu khi áp dụng</th></tr></thead>
+            <tbody id="lessons-rows"></tbody>
+          </table>
+          <details class="text-xs"><summary class="cursor-pointer font-semibold text-slate-700">Đoạn đang gắn vào prompt lượt đầu</summary>
+            <pre id="lessons-block" class="mt-1 max-h-56 overflow-auto whitespace-pre-wrap rounded bg-slate-50 p-2"></pre></details>
+        </div>
+      </details>
 
       <!-- Result / notice -->
       <div id="result" class="mt-6 hidden rounded-xl border p-4 text-sm"></div>
@@ -276,6 +317,82 @@
     const BATCH_MAX = 100;
     const UPLOAD_CHUNK = 5;          // photos uploaded (and resized by the server) at a time
     const batch = { files: [], id: null, cards: [], poll: null, startedAt: 0, noWorkerSince: 0 };
+
+    function chosenFlow() {
+      const el = document.querySelector('input[name="flow"]:checked');
+      return el ? parseInt(el.value, 10) : 1;
+    }
+    for (const radio of document.querySelectorAll('input[name="flow"]')) {
+      radio.addEventListener("change", () => localStorage.setItem("podFlow", String(chosenFlow())));
+    }
+    {
+      const savedFlow = localStorage.getItem("podFlow");
+      const el = savedFlow && document.querySelector(`input[name="flow"][value="${savedFlow}"]`);
+      if (el) el.checked = true;
+    }
+
+    // ---- Bài học chung (shared lessons) ------------------------------------
+    const LESSON_STATE = {
+      auto_on: ["✅ Đang áp dụng (tự động)", "text-emerald-700"],
+      on: ["📌 Bật thủ công", "text-amber-700"],
+      off: ["⛔ Tắt thủ công", "text-slate-500"],
+      auto_off: ["Chưa đủ ngưỡng", "text-slate-500"],
+      auto_capped: ["Đủ ngưỡng, vượt số câu tối đa", "text-slate-500"],
+      disabled: ["Đang tắt chung", "text-slate-400"],
+    };
+    function fpText(s) {
+      return s && s.count ? `${s.count} design · TB ${s.avgScore} điểm · Đạt ${s.passRate}%` : "chưa có số liệu";
+    }
+    function renderLessons(d) {
+      $("lessons-enabled").checked = d.settings.enabled;
+      for (const [id, key] of [["lessons-window", "window"], ["lessons-threshold", "threshold"], ["lessons-max", "maxActive"]]) {
+        if (document.activeElement !== $(id)) $(id).value = d.settings[key];
+      }
+      const active = d.lessons.filter((l) => l.active).length;
+      $("lessons-summary").textContent = d.settings.enabled ? `· ${active} bài học đang áp dụng · ${d.windowSize}/${d.settings.window} lượt chấm trong cửa sổ` : "· đang tắt";
+      $("lessons-without").textContent = fpText(d.firstPass.without);
+      $("lessons-with").textContent = fpText(d.firstPass.with);
+      const rows = $("lessons-rows");
+      rows.innerHTML = "";
+      for (const l of d.lessons) {
+        const tr = document.createElement("tr");
+        tr.className = "border-t border-slate-100 align-top";
+        const [stText, stClass] = LESSON_STATE[l.state] || [l.state, ""];
+        tr.innerHTML = `<td class="py-1 pr-2"><b></b><div class="text-[11px] text-slate-500"></div></td>
+          <td class="pr-2"></td><td class="pr-2 ${stClass}"></td>
+          <td class="pr-2"><select class="rounded border border-slate-300 bg-white px-1 py-0.5">
+            <option value="auto">Tự động</option><option value="on">Luôn bật</option><option value="off">Tắt</option></select></td>
+          <td></td>`;
+        const cells = tr.querySelectorAll("td");
+        cells[0].querySelector("b").textContent = l.label;
+        cells[0].querySelector("div").textContent = l.prompt;
+        cells[1].textContent = `${l.count}/${d.windowSize} lượt` + (l.count >= d.settings.threshold ? " ≥ ngưỡng" : "");
+        cells[2].textContent = stText;
+        cells[4].textContent = fpText(l.firstPassWith);
+        const sel = cells[3].querySelector("select");
+        sel.value = l.mode;
+        sel.addEventListener("change", () => saveLessons(`/api/lessons/${l.id}/mode`, { mode: sel.value }));
+        rows.append(tr);
+      }
+      $("lessons-block").textContent = d.promptBlock || "(không có — prompt lượt đầu giữ nguyên như cũ)";
+    }
+    async function loadLessons() {
+      try { renderLessons(await apiJson("/api/lessons")); } catch (err) { $("lessons-msg").textContent = err.message; }
+    }
+    async function saveLessons(url, body) {
+      try {
+        renderLessons(await apiJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+        $("lessons-msg").textContent = "Đã lưu ✓";
+      } catch (err) { $("lessons-msg").textContent = err.message; }
+    }
+    $("lessons-panel").addEventListener("toggle", () => { if ($("lessons-panel").open) loadLessons(); });
+    setTimeout(loadLessons, 0); // the summary line (how many lessons are on) shows without opening the panel
+    $("lessons-save").addEventListener("click", () => saveLessons("/api/lessons/settings", {
+      enabled: $("lessons-enabled").checked,
+      window: parseInt($("lessons-window").value, 10),
+      threshold: parseInt($("lessons-threshold").value, 10),
+      maxActive: parseInt($("lessons-max").value, 10),
+    }));
 
     function batchOptions() {
       return {
@@ -575,6 +692,7 @@
               <input type="checkbox" class="pick-box h-4 w-4 accent-violet-600" /> <span class="pick-text">Chọn Design</span>
             </label>
             <p class="name mt-1.5 truncate font-medium" title=""></p>
+            <a class="flow2 hidden w-fit rounded bg-violet-100 px-1.5 py-0.5 text-[11px] font-semibold text-violet-800 hover:bg-violet-200" target="_blank" rel="noopener" title="Luồng 2: ảnh đã cắt vùng design + phóng to + làm nét, đây là ảnh gửi ChatGPT — bấm để xem">Luồng 2 · xem ảnh đã crop</a>
             <div class="print-cfg mt-1 flex flex-wrap items-center gap-1">
               <select class="p-provider rounded border border-slate-300 bg-white px-1.5 py-0.5" title="Nhà in"></select>
               <select class="p-area min-w-0 flex-1 rounded border border-slate-300 bg-white px-1.5 py-0.5" title="Vùng in"></select>
@@ -772,6 +890,20 @@
       qa.textContent = qaText;
       qa.className = `qa truncate rounded px-2 py-0.5 text-left font-semibold ${qaClass}` + (qaText ? "" : " hidden");
       qa.title = (card.job && card.job.qa && card.job.qa.result && card.job.qa.result.summaryVi) || (card.job && card.job.qa && card.job.qa.error) || "";
+      const f2 = card.el.querySelector(".flow2");
+      const prepared = card.job && card.job.flow === 2 && card.job.flow2;
+      f2.classList.toggle("hidden", !prepared);
+      if (prepared) {
+        if (prepared.storedAs) {
+          f2.href = `/api/design-jobs/${card.job.jobId}/flow2-image`;
+          f2.textContent = prepared.method === "detected"
+            ? `Luồng 2 · crop ${Math.round(prepared.cropShare * 100)}% ảnh, ×${prepared.scale} → xem`
+            : `Luồng 2 · giữ cả ảnh, ×${prepared.scale} → xem`;
+        } else {
+          f2.removeAttribute("href");
+          f2.textContent = "Luồng 2 · tiền xử lý lỗi, gửi ảnh gốc";
+        }
+      }
       card.el.classList.toggle("border-red-300", canRetry);
       card.el.classList.toggle("border-emerald-300", !!final);
       if (compare.card === card) renderCompare();
@@ -884,6 +1016,15 @@
       renderQaDetail(job, r);
       $("cmp-meta").textContent = final ? `Tách nền ${final.width}×${final.height} px → file tải về 4×: ${x4Size(job)} · 300 DPI` +
         (r ? ` · Gemini: ${r.geminiStatus || "?"} ${r.score}/100` : "") : "";
+      if (job.flow === 2 && job.flow2 && job.flow2.storedAs) {
+        $("cmp-meta").append(" · ");
+        const a = document.createElement("a");
+        a.href = `/api/design-jobs/${job.jobId}/flow2-image`;
+        a.target = "_blank";
+        a.className = "font-semibold text-violet-700 underline";
+        a.textContent = `Luồng 2: ảnh gửi ChatGPT (${job.flow2.width}×${job.flow2.height})`;
+        $("cmp-meta").append(a);
+      }
       $("cmp-download").href = final ? designUrl(job.jobId, "transparent") : "#"; // RGBA, 300 DPI
       $("cmp-download-white").href = final ? designUrl(job.jobId, "white") : "#"; // #FFFFFF, 300 DPI
       const runs = (job.runAttempts || []).filter((a) => a.qa && a.qa.result)
@@ -1019,7 +1160,7 @@
         created = await apiJson("/api/batches", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ total: files.length, options: batchOptions() }),
+          body: JSON.stringify({ total: files.length, options: batchOptions(), flow: chosenFlow() }),
         });
       } catch (err) {
         showResult("Không tạo được lô: " + err.message, "error");

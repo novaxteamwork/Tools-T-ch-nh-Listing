@@ -58,7 +58,14 @@ from pod_studio.services.design_jobs import (
     parse_analysis_reply,
     normalize_options,
 )
-from pod_studio.services.chroma_cutout import pick_chroma_key, remove_chroma_background
+from pod_studio.services.flow2_preprocess import FLOW2_FILENAME, Flow2Params, preprocess as flow2_preprocess
+from pod_studio.services.shared_lessons import SharedLessons
+from pod_studio.services.chroma_cutout import (
+    KEY_HUE_MAX_SHARE,
+    key_hue_share,
+    pick_chroma_key,
+    remove_chroma_background,
+)
 from pod_studio.services.design_cutout import DEFAULT_TOLERANCE, remove_flat_background
 from pod_studio.services.local_remover import LocalRemovalEngine
 from pod_studio.services.upscaler import SCALE as UPSCALE, AIUpscaler
@@ -72,6 +79,7 @@ from pod_studio.services.post_processor import (
     SIZE_PRESETS,
     PostProcessor,
     PostProcessOptions,
+    suppress_upscale_key_tint,
 )
 
 logger = logging.getLogger("pod_extractor")
@@ -109,6 +117,18 @@ class CutoutOptions(BaseModel):
 class BatchCreateBody(BaseModel):
     total: int
     options: dict | None = None
+    flow: int = 1  # Luồng xử lý: 1 (mặc định, như cũ) / 2 (crop + phóng + làm nét trước ChatGPT, tối đa 2 lượt)
+
+
+class LessonModeBody(BaseModel):
+    mode: str  # auto / on / off
+
+
+class LessonSettingsBody(BaseModel):
+    enabled: bool | None = None
+    window: int | None = None
+    threshold: int | None = None
+    maxActive: int | None = None
 
 
 class PrintConfigBody(BaseModel):
@@ -352,7 +372,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.local_engine = LocalRemovalEngine(settings)
     app.state.post_processor = PostProcessor(settings)
-    app.state.design_jobs = DesignJobStore(settings)
+    # Bài học chung: recurring Gemini QA mistakes → reminders in new designs' first prompt.
+    app.state.lessons = SharedLessons(
+        settings.lessons_file, window=settings.lessons_window, threshold=settings.lessons_threshold,
+        max_active=settings.lessons_max_active, severities=settings.lessons_count_severities,
+        enabled=settings.lessons_enabled, jobs_dir=settings.jobs_dir,
+    )
+    app.state.design_jobs = DesignJobStore(settings, lessons=app.state.lessons)
+    flow2_params = Flow2Params(
+        target_side=settings.flow2_target_side, padding=settings.flow2_crop_padding,
+        sharpen_percent=settings.flow2_sharpen_percent, jpeg_quality=settings.flow2_jpeg_quality,
+    )
     app.state.upscaler = AIUpscaler(settings.model_cache_dir / "realesrgan", settings.upscale_engine,
                                     settings.upscale_threads)
     # One background upscale at a time (≈25 s of CPU per design on an M1).
@@ -457,6 +487,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _now_iso() -> str:
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
+    def _photo_free_of_key_hue(job_id: str, info: dict) -> bool:
+        """True when the shirt photo has no colour of the chroma key's hue:
+        then every key-tinted area of the result is spill (see key_hue_share)."""
+        key = info.get("chroma_key")
+        if info.get("method") != "chroma" or not key or info.get("chroma_fallback"):
+            return False
+        if sum(1 for i in (1, 3, 5) if int(key[i:i + 2], 16) > 128) != 2:  # magenta-type keys only
+            return False
+        photo = app.state.design_jobs.source_path(job_id, ".jpg")
+        try:
+            share = key_hue_share(photo, key)
+        except (OSError, ValueError):
+            return False
+        logger.debug("key hue share | job=%s | key=%s | %.4f", job_id, key, share)
+        return share < KEY_HUE_MAX_SHARE
+
     def _process_design(store: DesignJobStore, job_id: str) -> dict:
         """Background removal + post-processing of one finished design.
 
@@ -511,6 +557,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # clean the rim key-aware (no invented colours, no
                         # re-exposed key pixels). White/AI keep the old path.
                         matte_key=info.get("chroma_key") if info.get("method") == "chroma" else None,
+                        key_areas=_photo_free_of_key_hue(job_id, info),
                     ),
                 ).to_dict()
             except Exception as exc:
@@ -622,8 +669,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "invalid_batch_size", f"Mỗi lô từ 1 đến {settings.max_batch_size} ảnh.", 400
             )
         store: DesignJobStore = request.app.state.design_jobs
-        batch = store.create_batch(body.total, body.options)
-        logger.info("batch created | batch=%s | total=%d | options=%s", batch["batchId"], body.total, batch["options"])
+        max_runs = settings.flow2_max_runs if body.flow == 2 else None
+        batch = store.create_batch(body.total, body.options, flow=body.flow, max_runs=max_runs)
+        logger.info("batch created | batch=%s | total=%d | flow=%d | runs=%d | options=%s", batch["batchId"],
+                    body.total, batch["flow"], batch["maxRuns"], batch["options"])
         return batch
 
     @app.get("/api/batches/{batch_id}", tags=["design-jobs"])
@@ -726,9 +775,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # bg="transparent": PNG 32-bit RGBA, alpha = 0 all around the design.
     # bg="white": the same 4x design flattened on pure white #FFFFFF, PNG
     # 24-bit RGB (no alpha channel: never black / checkerboard anywhere).
-    # AI results are cached next to the design (<final id>_x4v2.png /
-    # _x4v2_white.png; "v2" = anime model + AI alpha, older caches are
-    # ignored): later downloads and ZIPs are instant.
+    # AI results are cached next to the design (<final id>_x4v3.png /
+    # _x4v3_white.png; "v3" = anime model + AI alpha + key-tint guard after
+    # the upscale, older caches are ignored): later downloads and ZIPs are instant.
     x4_locks: dict[str, threading.Lock] = {}
     x4_locks_guard = threading.Lock()
 
@@ -746,7 +795,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _x4_path(final_id: str, bg: str, canvas: tuple[int, int] | None = None) -> Path:
         size = f"_{canvas[0]}x{canvas[1]}" if canvas else ""
-        return settings.output_dir / f"{final_id}_x4v2{size}{'_white' if bg == 'white' else ''}.png"
+        return settings.output_dir / f"{final_id}_x4v3{size}{'_white' if bg == 'white' else ''}.png"
 
     def _design_rgba(job: dict) -> Image.Image:
         with Image.open(_design_path(job)) as im:
@@ -781,7 +830,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return path.is_file() and path.stat().st_mtime >= _design_path(job).stat().st_mtime
 
     def _x4_rgba(job: dict) -> tuple[Image.Image, str]:
-        """The design upscaled 4x, RGBA (AI result cached as <final id>_x4v2.png)."""
+        """The design upscaled 4x, RGBA (AI result cached as <final id>_x4v3.png)."""
         transparent = _x4_path(job["cutout"]["final"]["id"], "transparent")
         if _fresh(job, transparent):
             with Image.open(transparent) as im:
@@ -789,10 +838,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return im.convert("RGBA"), "ai"
         started = time.time()
         upscaler: AIUpscaler = app.state.upscaler
-        arr, method = upscaler.upscale_rgba(np.asarray(_design_rgba(job)))
+        small = np.asarray(_design_rgba(job))
+        arr, method = upscaler.upscale_rgba(small)
+        # Pink ringing the upscale itself drew along white / red edges and in
+        # fine texture (never where the cleaned design is pink).
+        cutout = job.get("cutout") or {}
+        fixed = suppress_upscale_key_tint(arr, small, cutout.get("chroma_key")) if cutout.get("method") == "chroma" else 0
+        del small
         big = Image.fromarray(arr, "RGBA")
-        logger.info("upscale x%d | job=%s | %s | %dx%d | %.1f s", UPSCALE, job["jobId"], method,
-                    big.width, big.height, time.time() - started)
+        logger.info("upscale x%d | job=%s | %s | %dx%d | key tint fixed %d px | %.1f s", UPSCALE, job["jobId"],
+                    method, big.width, big.height, fixed, time.time() - started)
         if method == "ai":  # one AI run per design, whatever the canvas / background asked later
             tmp = transparent.with_suffix(".part")
             tmp.write_bytes(_encode_png(big))
@@ -989,6 +1044,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         print_area: str | None = Form(None, description="Vùng in: front / back (mặc định front)."),
         prompt_mode: str | None = Form(None, description="Chế độ Prompt: prompt_1 (mặc định) / prompt_2."),
         start: bool = Form(False, description="true: vào hàng đợi ChatGPT ngay; mặc định chờ bấm Tách design."),
+        flow: int | None = Form(None, description="Luồng xử lý 1 / 2 (ảnh không thuộc lô; ảnh trong lô theo luồng của lô)."),
     ):
         store: DesignJobStore = request.app.state.design_jobs
         if provider != PROVIDER:
@@ -1002,6 +1058,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             store.get_batch(batch_id)  # 404 when unknown
         batch = store.get_batch(batch_id) if batch_id else None
         method = (batch["options"] if batch else DEFAULT_OPTIONS).get("method")
+        flow_id = int(batch.get("flow") or 1) if batch else (flow or 1)
+        if flow_id not in (1, 2):
+            raise AppError("invalid_flow", "Luồng xử lý phải là 1 hoặc 2.", 400)
         prompt = build_prompt(prompt_hint, settings.max_prompt_hint_chars)  # checks the hint early
         print_config = {"provider": print_provider, "area": print_area}
         prompt_mode_id = get_prompt_mode(prompt_mode).id  # 400 before anything is stored
@@ -1021,6 +1080,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 quality=settings.design_input_jpeg_quality,
                 max_pixels=settings.max_image_pixels,
             )
+            flow2 = None
+            if flow_id == 2:
+                # Luồng 2: crop the print, enlarge, sharpen (from the full-size upload) for ChatGPT.
+                try:
+                    flow2 = await run_in_threadpool(
+                        flow2_preprocess, upload, store.source_path(job_id, "").parent / FLOW2_FILENAME, flow2_params)
+                except Exception as exc:  # noqa: BLE001 - ChatGPT then gets the photo as in Luồng 1
+                    logger.warning("flow 2 preprocessing failed, photo sent as uploaded | job=%s | %s", job_id, exc)
+                    flow2 = {"method": "error", "error": str(exc)[:300]}
             upload.unlink()
             size = source.stat().st_size
             chroma_key = None
@@ -1042,10 +1110,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 print_config=print_config,
                 prompt_hint=prompt_hint,
                 prompt_mode_id=prompt_mode_id,
+                flow=flow_id,
+                flow2=flow2,
             )
         except Exception:
             store.discard(job_id)
             raise
+        if flow2 and flow2.get("storedAs"):
+            logger.info("flow 2 prepared | job=%s | %s crop=%s (%.0f%% of the photo) x%.2f → %dx%d %d bytes",
+                        job_id, flow2["method"], flow2["crop"], 100 * flow2["cropShare"], flow2["scale"],
+                        flow2["width"], flow2["height"], flow2["sizeBytes"])
         logger.info(
             "design job created | job=%s | batch=%s #%d | file=%s | original=%d bytes | sent=%dx%d %d bytes | bg=%s",
             job_id, batch_id, index, file.filename, original_size, width, height, size, job.get("chromaKey") or "white",
@@ -1057,6 +1131,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def print_providers():
         """Nhà in, vùng in và kích thước canvas xuất file (core/print_providers.py)."""
         return print_catalog()
+
+    @app.get("/api/design-jobs/{job_id}/flow2-image", tags=["design-jobs"])
+    async def get_flow2_image(request: Request, job_id: str):
+        """Luồng 2: the prepared photo (crop + enlarge + sharpen) ChatGPT was given."""
+        store: DesignJobStore = request.app.state.design_jobs
+        job = store.get(job_id)
+        path = store.chatgpt_image_path(job)
+        if not job.get("flow2") or path == store.image_path(job):
+            raise AppError("flow2_not_found", "Design này không chạy Luồng 2 (không có ảnh tiền xử lý).", 404)
+        return FileResponse(path, media_type="image/jpeg")
+
+    @app.get("/api/lessons", tags=["qa"])
+    async def get_lessons(request: Request):
+        """Bài học chung: groups, counts in the sliding window, state, first-pass QA before / after."""
+        return request.app.state.lessons.status()
+
+    @app.post("/api/lessons/settings", tags=["qa"])
+    async def set_lesson_settings(request: Request, body: LessonSettingsBody):
+        try:
+            return request.app.state.lessons.set_settings(
+                enabled=body.enabled, window=body.window, threshold=body.threshold, max_active=body.maxActive)
+        except ValueError as exc:
+            raise AppError("invalid_lesson_settings",
+                           "Cửa sổ 5–500 lượt, ngưỡng 1–500, số bài học tối đa 1–7.", 400,
+                           detail={"field": str(exc)}) from exc
+
+    @app.post("/api/lessons/{lesson_id}/mode", tags=["qa"])
+    async def set_lesson_mode(request: Request, lesson_id: str, body: LessonModeBody):
+        """auto (theo cửa sổ trượt) / on (luôn bật) / off (tắt)."""
+        try:
+            return request.app.state.lessons.set_mode(lesson_id, body.mode)
+        except KeyError as exc:
+            raise AppError("lesson_not_found", "Không có bài học này.", 404) from exc
+        except ValueError as exc:
+            raise AppError("invalid_lesson_mode", "mode phải là auto, on hoặc off.", 400) from exc
 
     @app.get("/api/qa-policy", tags=["qa"])
     async def get_qa_policy():

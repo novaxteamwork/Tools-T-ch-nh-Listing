@@ -49,6 +49,7 @@ from pod_studio.core.print_providers import print_spec
 from pod_studio.core import qa_policy
 from pod_studio.core.prompt_modes import DEFAULT_PROMPT_MODE, PromptMode, prompt_mode
 from pod_studio.services import qa_checks
+from pod_studio.services.shared_lessons import SharedLessons
 
 #: Uploaded, waiting for the user to choose the print provider / area and
 #: press "Tách design": never handed to the extension in this state.
@@ -137,6 +138,8 @@ QA_WARN_SCORE = qa_policy.WARN_SCORE  # 75–90 Chưa đạt, < 75 Không đạt
 #: run is done and graded, the photos QA did not pass (score <= 90) are
 #: extracted again by ChatGPT and graded again; after run 3 it stops.
 MAX_RUNS = 3
+#: Luồng xử lý chosen at upload (per batch): 1 = as before, 2 = prepared photo.
+FLOWS = (1, 2)
 #: A batch whose uploads stopped short of ``total`` (an upload failed on the
 #: page) is treated as complete once the newest photo is this old.
 UPLOAD_SETTLE_SECONDS = 120
@@ -356,6 +359,7 @@ def two_stage_prompts(job: dict, mode: PromptMode) -> tuple[str, str]:
         _print_context(job.get("print")),
         f"Additional instructions from the user: {job['promptHint']}" if job.get("promptHint") else "",
         qa_feedback((job.get("previousAttempt") or {}).get("qa")) if job.get("qaRegenerations") else "",
+        job.get("lessonsText") or "",  # Bài học chung: first pass only (see DesignJobStore._apply_lessons)
     ) if x]
     tail = ("\n" + "\n".join(extras)) if extras else ""
     analysis = ANALYSIS_TEMPLATES[mode.analysis or "json_spec_v1"].replace(KEY_PLACEHOLDER, key) + tail
@@ -784,8 +788,9 @@ _CONVERSATION_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 
 
 class DesignJobStore:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, lessons: SharedLessons | None = None) -> None:
         self._root = settings.jobs_dir
+        self._lessons = lessons
         self._batches_root = settings.batches_dir
         self._output_dir = settings.output_dir
         self._timeout_seconds = settings.design_job_timeout_seconds
@@ -797,9 +802,13 @@ class DesignJobStore:
         self._load()
 
     # -- batches ----------------------------------------------------------
-    def create_batch(self, total: int, options: dict | None = None) -> dict:
+    def create_batch(self, total: int, options: dict | None = None, flow: int = 1,
+                     max_runs: int | None = None) -> dict:
         """A batch of photos: ChatGPT extracts each design, Gemini grades it,
-        photos QA did not pass (<= 90) are redone, up to MAX_RUNS runs."""
+        photos QA did not pass (<= 90) are redone, up to ``max_runs`` runs
+        (MAX_RUNS by default; Luồng 2 passes its own limit, 2)."""
+        if flow not in FLOWS:
+            raise AppError("invalid_flow", "Luồng xử lý phải là 1 hoặc 2.", 400)
         batch = {
             "batchId": uuid.uuid4().hex,
             "total": total,
@@ -810,7 +819,10 @@ class DesignJobStore:
             # Lượt chạy (see MAX_RUNS). Batches made before runs existed have no
             # "maxRuns" and are never re-run automatically.
             "run": 1,
-            "maxRuns": MAX_RUNS,
+            "maxRuns": max(1, min(MAX_RUNS, max_runs or MAX_RUNS)),
+            # Luồng 1 = the photo as uploaded; Luồng 2 = cropped / enlarged /
+            # sharpened before ChatGPT (services/flow2_preprocess.py).
+            "flow": flow,
             "runsDone": False,
             "createdAt": _now(),
         }
@@ -877,9 +889,13 @@ class DesignJobStore:
         print_config: dict | None = None,
         prompt_hint: str = "",
         prompt_mode_id: str | None = None,
+        flow: int = 1,
+        flow2: dict | None = None,
     ) -> dict:
         """Write the record for an already-saved source image: DRAFT (waits
-        for "Tách design"), or PENDING right away with ``draft=False``."""
+        for "Tách design"), or PENDING right away with ``draft=False``.
+        ``flow2``: what flow2_preprocess did (Luồng 2); its picture is what
+        ChatGPT gets, the original photo stays for the page and Gemini QA."""
         options = dict(DEFAULT_OPTIONS)
         if batch_id is not None:
             options = self.get_batch(batch_id)["options"]
@@ -909,6 +925,8 @@ class DesignJobStore:
                 **(extra_image_info or {}),
             },
             "options": options,
+            "flow": flow,
+            "flow2": flow2,
             "workerId": None,
             "attempts": 0,
             "retries": 0,
@@ -1021,6 +1039,27 @@ class DesignJobStore:
                     self._write_batch(batch)
         return started
 
+    def _apply_lessons(self, job: dict) -> None:
+        """Bài học chung: the first pass of a design (not a redo, which
+        already gets Gemini's exact notes on its own previous attempt) gets
+        the active pre-written reminders appended to its prompt (Prompt 1:
+        ``prompt`` and ``backgroundInstruction``; Prompt 2: both stage
+        prompts, via ``lessonsText``). Built from the base prompt at every
+        claim, so a requeued job never collects them twice."""
+        first = not job.get("qaRegenerations")
+        text, ids = self._lessons.prompt_block() if (self._lessons and first) else ("", [])
+        job["lessonsApplied"], job["lessonsText"] = ids, text
+        if not first:
+            return  # _regenerate already rebuilt the prompt from the base one + Gemini's notes
+        job.setdefault("basePrompt", job.get("prompt"))
+        job.setdefault("baseBackgroundInstruction", job.get("backgroundInstruction"))
+        if job.get("basePrompt"):
+            job["prompt"] = f"{job['basePrompt']}\n\n{text}" if text else job["basePrompt"]
+        base_bg = job.get("baseBackgroundInstruction")
+        job["backgroundInstruction"] = "\n\n".join(p for p in (base_bg, text) if p) or None
+        if ids:
+            self._event(job, "lessons", None, ", ".join(ids))
+
     @staticmethod
     def _apply_prompt_mode(job: dict) -> None:
         """Prompts of the job's Chế độ Prompt, built when it is claimed (so the
@@ -1075,9 +1114,24 @@ class DesignJobStore:
         self.recover_stale()
         job = copy.deepcopy(self._get(job_id))
         if include_base64:
-            data = self.image_path(job).read_bytes()
-            job["image"]["base64"] = base64.b64encode(data).decode("ascii")
+            path = self.chatgpt_image_path(job)
+            if path != self.image_path(job):
+                # Luồng 2: ChatGPT gets the cropped / enlarged / sharpened photo.
+                prepared = job["flow2"]
+                job["image"].update(width=prepared["width"], height=prepared["height"], mimeType="image/jpeg",
+                                    sizeBytes=prepared["sizeBytes"])
+            job["image"]["base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
         return job
+
+    def chatgpt_image_path(self, job: dict) -> Path:
+        """The picture ChatGPT is given: Luồng 2's prepared photo when it
+        exists, else the uploaded photo."""
+        prepared = (job.get("flow2") or {}).get("storedAs")
+        if prepared:
+            path = self._job_dir(job["jobId"]) / prepared
+            if path.is_file():
+                return path
+        return self.image_path(job)
 
     def list(self) -> list[dict]:
         self.recover_stale()
@@ -1128,6 +1182,7 @@ class DesignJobStore:
             job["extensionVersion"] = extension_version
             job["claimedAt"] = job["startedAt"] = job["updatedAt"] = now
             job["attempts"] = job.get("attempts", 0) + 1
+            self._apply_lessons(job)
             self._apply_prompt_mode(job)
             job.pop("missingSince", None)
             self._enter_stage(job, "Đã nhận job (ChatGPT)", worker_id)
@@ -1555,6 +1610,11 @@ class DesignJobStore:
             qa.update(status=QA_DONE, result=normalize_qa_result(result, qa.get("checks")), error=None,
                       doneAt=_now(), doneBy=worker_id)
             self._qa_log_file(job, {"raw": result, "result": qa["result"]})
+            if self._lessons is not None:
+                try:
+                    self._lessons.record(job, qa["result"])
+                except Exception:  # statistics must never break grading
+                    _logger.exception("shared lessons: cannot record job %s", job_id)
             job["updatedAt"] = _now()
             self._event(job, f"qa-{qa['result']['verdict'].lower()} ({qa['result']['score']})", worker_id)
             self._write(job)

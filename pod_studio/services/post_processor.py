@@ -186,6 +186,28 @@ KEY_NOISE_CAST = 60           # … tinted towards the key's complement (spill n
 KEY_NOISE_REACH = 1.5         # … and not touching the design (px from alpha >= 200)
 KEY_GHOST_MAX_PX = 12         # isolated faint islands (max alpha < 128) this small
 BLEED_SOURCE_ALPHA = 128
+# Key spill inside the design (distress / grunge texture, letter counters):
+# opaque pixels that are a design colour mixed with a bit of the key (pale
+# pink dots on cream with a magenta key) — the cutout keeps them opaque
+# because they are far from the key itself.
+KEY_SPILL_MIN_TINT = 6        # leans to the key's hue (magenta: min(R, B) - G > 6)
+KEY_SPILL_MIN_SHARE = 0.06    # holds at least 6 % key compared with a neighbour
+KEY_SPILL_RADIUS = 3          # neighbours (px) it may have been mixed from
+KEY_SPILL_SOURCE_ALPHA = 200  # a neighbour must be (nearly) opaque
+KEY_SPILL_MAX_ERROR = 40.0    # RGB distance: once the key is removed it IS that neighbour's colour
+KEY_SPILL_KEEP_CORE = 9       # a tinted area with this many px surviving a 5x5 erosion is real artwork
+KEY_SPILL_RECOLOUR_ABOVE = 0.5  # more key than this: take the neighbour's colour (unmixing is noisy)
+KEY_SPILL_MIN_SHIFT = 28.0    # the key moved the colour visibly (RGB units): not just noise in a dark / red area
+KEY_SPILL_PINK_SHIFT = 14.0   # … a clearly pink pixel (key channels balanced) is spill from half that
+KEY_SPILL_GAIN = 0.5          # and removing it fits the neighbour at least twice as well as before
+KEY_SPILL_HOLE = 0.25         # holding at least 25 % key: also see-through (a scratch), else recolour only
+KEY_SPILL_SPOT_PX = 64       # tinted spots up to this size may match the design's clean palette
+KEY_SPILL_PALETTE = 48        # clean colours kept in that palette
+KEY_SPILL_NEUTRAL_SPREAD = 70  # palette = neutral tones only (white, cream, beige, grey: max - min channel <= 70)
+KEY_SPILL_SPOT_TINT = 12      # spots / specks must be clearly tinted …
+KEY_SPILL_BALANCE = 35        # … with the key's channels balanced (magenta: |R - B| <= tint / 2 + 35): pink, not red / violet
+KEY_SPILL_SPOT_ERROR = 24.0   # and match a palette colour closely
+KEY_SPECK_MAX_PX = 4          # stray islands this small that were key-tinted are dropped
 
 
 def parse_key(value: str | None) -> tuple[int, int, int] | None:
@@ -242,6 +264,279 @@ def _despeckle_key_noise(rgba: np.ndarray, key: tuple[int, int, int]) -> tuple[i
     ghost = np.isin(labels, ids) if ids.size else np.zeros(alpha.shape, bool)
     alpha[ghost] = 0
     return int(spill.sum()), int(ghost.sum())
+
+
+def _disc_offsets(radius: int) -> list[tuple[int, int]]:
+    return [(dy, dx) for dy in range(-radius, radius + 1) for dx in range(-radius, radius + 1)
+            if (dy or dx) and dy * dy + dx * dx <= radius * radius + 1]
+
+
+def _spill_fit(c, tc, s, ts, k, key_tint, min_shift=KEY_SPILL_MIN_SHIFT):
+    """Spill test of pixels ``c`` (tint ``tc``) against candidate sources
+    ``s`` (tint ``ts``): (ok, error, key share t). ``ok``: removing the key
+    share gives back the source colour, visibly and clearly better than the
+    pixel itself matched it."""
+    import numpy as np
+
+    t = (tc - ts) / np.maximum(key_tint - ts, 1.0)
+    ok = t >= KEY_SPILL_MIN_SHARE
+    t = np.clip(t, 0.0, 0.98)
+    f = (c - t[..., None] * k) / (1.0 - t)[..., None]
+    err = np.linalg.norm(f - s, axis=-1)
+    shift = t * np.linalg.norm(k - s, axis=-1)
+    before = np.linalg.norm(c - s, axis=-1)
+    ok &= (shift >= min_shift) & (err <= KEY_SPILL_GAIN * before) & (err <= KEY_SPILL_MAX_ERROR)
+    return ok, err, t
+
+
+def _clean_palette(colour: np.ndarray, clean: np.ndarray, max_colours: int = KEY_SPILL_PALETTE) -> np.ndarray:
+    """The design's main clean neutral colours (white, cream, beige, grey):
+    mean colour of the most frequent 32-level RGB bins of the clean, opaque,
+    low-saturation pixels (each >= 0.1 % of them)."""
+    import numpy as np
+
+    px = colour[clean]
+    px = px[(px.max(axis=1) - px.min(axis=1)) <= KEY_SPILL_NEUTRAL_SPREAD]
+    if px.shape[0] < 50:
+        return np.zeros((0, 3), np.float32)
+    if px.shape[0] > 400_000:
+        px = px[:: px.shape[0] // 400_000 + 1]
+    q = (px // 32).astype(np.int32)
+    code = q[:, 0] * 64 + q[:, 1] * 8 + q[:, 2]
+    counts = np.bincount(code, minlength=512)
+    sums = np.stack([np.bincount(code, px[:, i], minlength=512) for i in range(3)], -1)
+    order = np.argsort(counts)[::-1][:max_colours]
+    order = order[counts[order] >= max(px.shape[0] // 1000, 5)]
+    return (sums[order] / counts[order, None]).astype(np.float32)
+
+
+def _decontaminate_key(
+    rgba: np.ndarray, key: tuple[int, int, int], radius: int = KEY_SPILL_RADIUS, areas: bool = False
+) -> tuple[dict[str, int], np.ndarray]:
+    """Remove key spill from pixels anywhere in the design, opaque ones included
+    (magenta-type keys; a green key keeps the rim-only cleanup).
+
+    A pixel C counts as spill when it is *provably* a mix of the key K and a
+    clean design colour S: its hue leans to the key (magenta: R and B above
+    G), and removing the key share t it holds more than S — t = (tint(C) -
+    tint(S)) / (tint(K) - tint(S)) with tint the key dominance (min(R, B) - G
+    for magenta) — gives back S (F = (C - t*K) / (1 - t) within
+    ``KEY_SPILL_MAX_ERROR`` of S). Noise is not spill: the key must have
+    moved the colour visibly (t * |K - S| >= 28 RGB, 14 for a clearly pink
+    pixel: R ≈ B > G on magenta) and taking it out must
+    fit S at least twice as well as the pixel did, so dark / red pixels a few
+    units off purple stay as they are.
+
+    Sources, in order:
+      1. a nearly-opaque neighbour within ``radius`` px (rims, scratches);
+      2. small, clearly pink spots only (tinted area <= ``KEY_SPILL_SPOT_PX``,
+         key channels balanced: pink, never red / orange / violet): one of
+         the design's main clean *neutral* colours (a pale-pink dot inside a
+         dark texture has no clean neighbour: it was a cream / white dot);
+      3. only with ``areas`` (the photo proves the print has no pink): any
+         clearly pink pixel still unexplained — the key share is removed
+         down to a neutral hue.
+    The pixel takes F (S when t > 0.5). Holding >= 25 % key it also gets
+    alpha * (1 - t): a pinhole full of key becomes a see-through scratch,
+    while a pale-pink dot in a cream area just becomes cream (no mottled
+    transparency inside solid areas).
+
+    Never touched: red, navy, purple artwork (no source explains it as key +
+    design colour), pale pink / lavender next to white (< 6 % key) and any
+    key-tinted *area* with a solid core (``KEY_SPILL_KEEP_CORE`` px surviving
+    a 5x5 erosion): that is real artwork — unless ``areas`` (the shirt photo
+    has no colour of the key's hue at all): then tinted areas are cleaned
+    too, against neighbours and the neutral palette (a white panel drawn
+    20 % see-through over magenta becomes white). Returns (stats, tinted).
+    """
+    import cv2
+    import numpy as np
+
+    stats = {"despilled_px": 0, "see_through_px": 0, "palette_px": 0, "neutral_px": 0}
+    if sum(1 for v in key if v > 128) != 2:
+        # Magenta-type keys only: on a green key, olive / khaki / leaf greens
+        # are everyday artwork and a green tint proves nothing.
+        return stats, np.zeros(rgba.shape[:2], bool)
+    alpha = rgba[:, :, 3]
+    colour = rgba[:, :, :3].astype(np.float32)
+    tint = _keyness(colour, key).astype(np.float32)
+    k = np.array(key, np.float32)
+    key_tint = float(_keyness(k[None, None], key)[0, 0])
+    tinted = (alpha > 0) & (tint > KEY_SPILL_MIN_TINT)
+    if key_tint < 60 or not tinted.any():
+        return stats, tinted
+    t8 = tinted.astype(np.uint8)
+    core = cv2.erode(t8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    count, labels, cc, _ = cv2.connectedComponentsWithStats(t8, connectivity=8)
+    core_px = np.bincount(labels[core > 0], minlength=count)
+    artwork = core_px >= KEY_SPILL_KEEP_CORE
+    artwork[0] = False
+    if areas:
+        artwork[:] = False
+    target = tinted & ~artwork[labels]
+    ys, xs = np.nonzero(target)
+    if not ys.size:
+        return stats, tinted
+    area = cc[labels[ys, xs], cv2.CC_STAT_AREA]
+    del t8, core, labels
+    source = alpha >= KEY_SPILL_SOURCE_ALPHA
+    h, w = alpha.shape
+    c = colour[ys, xs]
+    tc = tint[ys, xs]
+    best_err = np.full(ys.size, np.inf, np.float32)
+    best_t = np.zeros(ys.size, np.float32)
+    best_s = c.copy()
+    # Clearly pink pixels (key channels balanced: not a red, orange or violet
+    # detail of the artwork) count as spill from a fainter tint, and only
+    # they may use the fallbacks below.
+    high = [i for i in range(3) if key[i] > 128]
+    spread = c[:, high].max(axis=1) - c[:, high].min(axis=1) if len(high) > 1 else np.zeros_like(tc)
+    pinkish = (tc >= KEY_SPILL_SPOT_TINT) & (spread <= 0.5 * tc + KEY_SPILL_BALANCE)
+    min_shift = np.where(pinkish, KEY_SPILL_PINK_SHIFT, KEY_SPILL_MIN_SHIFT).astype(np.float32)
+    # 1. neighbours
+    for dy, dx in _disc_offsets(radius):
+        cy, cx = ys + dy, xs + dx
+        inside = (cy >= 0) & (cy < h) & (cx >= 0) & (cx < w)
+        cy = np.clip(cy, 0, h - 1)
+        cx = np.clip(cx, 0, w - 1)
+        usable = inside & source[cy, cx] & ~target[cy, cx]
+        if not usable.any():
+            continue
+        s = colour[cy, cx]
+        ok, err, t = _spill_fit(c, tc, s, tint[cy, cx], k, key_tint, min_shift)
+        better = usable & ok & (err < best_err)
+        best_err[better] = err[better]
+        best_t[better] = t[better]
+        best_s[better] = s[better]
+    fixed = np.isfinite(best_err)
+    # 2. small spots: the design's clean neutral palette
+    spot = ~fixed & pinkish & ((area <= KEY_SPILL_SPOT_PX) | areas)
+    if spot.any():
+        palette = _clean_palette(colour, source & (tint <= 0) & ~tinted)
+        if palette.shape[0]:
+            p_tint = _keyness(palette[None], key)[0].astype(np.float32)
+            idx = np.nonzero(spot)[0]
+            ok, err, t = _spill_fit(c[idx, None], tc[idx, None], palette[None], p_tint[None], k, key_tint,
+                                    KEY_SPILL_PINK_SHIFT)
+            err = np.where(ok & (err <= KEY_SPILL_SPOT_ERROR), err, np.inf)
+            pick = err.argmin(axis=1)
+            got = np.isfinite(err[np.arange(idx.size), pick])
+            idx, pick = idx[got], pick[got]
+            rows = np.nonzero(got)[0]
+            best_err[idx] = err[rows, pick]
+            best_t[idx] = t[rows, pick]
+            best_s[idx] = palette[pick]
+            stats["palette_px"] = int(idx.size)
+    fixed = np.isfinite(best_err)
+    # 3. photo proves the print has no pink: what is left goes neutral (tint 0)
+    speck = ~fixed & pinkish if areas else np.zeros_like(fixed)
+    if speck.any():
+        t = tc[speck] / key_tint
+        f = np.clip((c[speck] - t[:, None] * k) / (1.0 - t)[:, None], 0, 255)
+        visible = t * np.linalg.norm(k - f, axis=-1) >= KEY_SPILL_PINK_SHIFT
+        idx = np.nonzero(speck)[0][visible]
+        best_err[idx] = 0.0
+        best_t[idx] = t[visible]
+        best_s[idx] = f[visible]
+        stats["neutral_px"] = int(idx.size)
+    fix = np.isfinite(best_err)
+    if not fix.any():
+        return stats, tinted
+    t = best_t[fix]
+    c = c[fix]
+    f = np.clip((c - t[:, None] * k) / (1.0 - t)[:, None], 0, 255)
+    new = np.where((t > KEY_SPILL_RECOLOUR_ABOVE)[:, None], best_s[fix], f)
+    fy, fx = ys[fix], xs[fix]
+    old_alpha = alpha[fy, fx].astype(np.float32)
+    new_alpha = np.where(t >= KEY_SPILL_HOLE, np.rint(old_alpha * (1.0 - t)), old_alpha).astype(np.uint8)
+    rgba[fy, fx, :3] = np.rint(new).astype(np.uint8)
+    alpha[fy, fx] = new_alpha
+    stats["despilled_px"] = int(fix.sum())
+    stats["see_through_px"] = int((new_alpha < old_alpha).sum())
+    return stats, tinted
+
+
+def _drop_key_specks(rgba: np.ndarray, tinted: np.ndarray, max_px: int = KEY_SPECK_MAX_PX) -> int:
+    """Drop stray visible islands of at most ``max_px`` px (not touching the
+    design) that were key-tinted: the pink grains left in the transparent
+    gaps of a distressed print. Untinted dots (a white sparkle) are kept."""
+    import cv2
+    import numpy as np
+
+    alpha = rgba[:, :, 3]
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((alpha > 0).astype(np.uint8), connectivity=8)
+    small = stats[:, cv2.CC_STAT_AREA] <= max_px
+    small[0] = False
+    if not small[1:].any():
+        return 0
+    hit = np.bincount(labels[tinted], minlength=count) > 0
+    ids = np.nonzero(small & hit)[0]
+    if not ids.size:
+        return 0
+    drop = np.isin(labels, ids)
+    alpha[drop] = 0
+    return int(drop.sum())
+
+
+def _pinkish(rgb: np.ndarray, key: tuple[int, int, int]) -> np.ndarray:
+    """Clearly of the key's hue: key dominance >= KEY_SPILL_SPOT_TINT with the
+    key's channels balanced (magenta: R ≈ B > G — pink, not red / violet)."""
+    import numpy as np
+
+    rgb = rgb.astype(np.int16)
+    tint = _keyness(rgb, key)
+    hit = tint >= KEY_SPILL_SPOT_TINT
+    high = [i for i in range(3) if key[i] > 128]
+    if len(high) > 1:
+        hit &= (rgb[..., high].max(-1) - rgb[..., high].min(-1)) <= tint // 2 + KEY_SPILL_BALANCE
+    return hit
+
+
+def suppress_upscale_key_tint(
+    big: np.ndarray, small: np.ndarray, key_hex: str | None, radius: int = 2
+) -> int:
+    """After the 4x AI upscale: key-hued pixels the *upscale* created.
+
+    Real-ESRGAN adds single pink pixels of ringing along white / red edges
+    and in fine texture, where the cleaned design (``small``) has none. A
+    pixel of ``big`` (RGBA, in place) that is clearly of the key's hue while
+    its source pixel area in ``small`` (3x3 around it) holds no such colour
+    takes the mean colour of its non-tinted visible neighbours (5x5). Pinks
+    already present in the design are left as they are. Returns px fixed."""
+    import cv2
+    import numpy as np
+
+    key = parse_key(key_hex)
+    if key is None or sum(1 for v in key if v > 128) != 2:  # magenta-type keys only
+        return 0
+    bh, bw = big.shape[:2]
+    sh, sw = small.shape[:2]
+    if bh < sh or bw < sw:
+        return 0
+    pink = _pinkish(big[..., :3], key) & (big[..., 3] >= 32)
+    if not pink.any():
+        return 0
+    native = (_pinkish(small[..., :3], key) & (small[..., 3] > 0)).astype(np.uint8)
+    native = cv2.dilate(native, np.ones((3, 3), np.uint8))
+    native_big = cv2.resize(native, (bw, bh), interpolation=cv2.INTER_NEAREST).astype(bool)
+    ys, xs = np.nonzero(pink & ~native_big)
+    del native_big
+    if not ys.size:
+        return 0
+    total = np.zeros((ys.size, 3), np.float32)
+    weight = np.zeros(ys.size, np.float32)
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if not (dy or dx):
+                continue
+            cy = np.clip(ys + dy, 0, bh - 1)
+            cx = np.clip(xs + dx, 0, bw - 1)
+            ok = ~pink[cy, cx] & (big[cy, cx, 3] >= 32)
+            total[ok] += big[cy[ok], cx[ok], :3]
+            weight[ok] += 1
+    has = weight > 0
+    big[ys[has], xs[has], :3] = np.rint(total[has] / weight[has, None]).astype(np.uint8)
+    return int(has.sum())
 
 
 def _unmatte_key(rgba: np.ndarray, key: tuple[int, int, int], radius: int = KEY_UNMATTE_RADIUS) -> int:
@@ -399,6 +694,10 @@ class PostProcessOptions:
     # cleaned key-aware (spill despeckle + unmatting + hidden-colour bleed)
     # instead of the max-filter defringe and the alpha re-smoothing.
     matte_key: str | None = None
+    # The shirt photo holds no colour of the key's hue (no pink / purple
+    # artwork for a magenta key): key-tinted *areas* are spill too, not only
+    # small spots (a white panel ChatGPT drew 20 % see-through over magenta).
+    key_areas: bool = False
 
     def canvas_size(self) -> tuple[int, int] | None:
         """Target canvas (width, height), or ``None`` to keep the source size."""
@@ -799,10 +1098,15 @@ class PostProcessor:
         3. bleed: invisible pixels take the nearest design colour so resizing
            and the 4x upscale cannot pull the key back into the edge.
         """
-        stats = {"spill_px": 0, "ghost_px": 0, "unmatted_px": 0}
+        stats = {"spill_px": 0, "ghost_px": 0, "despilled_px": 0, "see_through_px": 0,
+                 "palette_px": 0, "neutral_px": 0, "speck_px": 0, "unmatted_px": 0}
         with _measure(timings, "key_cleanup_ms"):
             stats["spill_px"], stats["ghost_px"] = _despeckle_key_noise(rgba, key)
             if opts.defringe:
+                spill, tinted = _decontaminate_key(rgba, key, areas=opts.key_areas)
+                stats.update(spill)
+                stats["speck_px"] = _drop_key_specks(rgba, tinted)
+                del tinted
                 stats["unmatted_px"] = _unmatte_key(rgba, key)
             _bleed_hidden(rgba)
         logger.debug("Key cleanup | key=%s | %s", key, stats)

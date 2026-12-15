@@ -938,7 +938,7 @@ def test_white_method_batch_keeps_white_prompt(client):
 # ---- Lượt chạy (QA > 90, tối đa 3 lượt) ----------------------------------------
 def _run_batch(client, colors):
     batch = client.post("/api/batches", json={"total": len(colors)}).json()
-    assert batch["autoRetryQaFail"] is True and "flow" not in batch and "autoListingOnPass" not in batch
+    assert batch["autoRetryQaFail"] is True and batch["flow"] == 1 and "autoListingOnPass" not in batch
     for index, color in enumerate(colors):
         _upload(client, encode_png(Image.new("RGB", (60, 80), color)), name=f"IMG_{index + 1}.jpg",
                 batch_id=batch["batchId"], index=str(index))

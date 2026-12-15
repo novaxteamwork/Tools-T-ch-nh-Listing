@@ -745,3 +745,129 @@ def test_key_cleanup_option_validation_and_legacy_default(processor, chroma_cuto
     assert err.value.status_code == 422
     _, result = _run(processor, cut)
     assert result.edge_mode == "legacy" and result.edge_cleanup is None
+
+
+# ---------------------------------------------------------------------------
+# Key spill inside the design: distress / grunge, pale-pink specks
+# ---------------------------------------------------------------------------
+MAGENTA = (252, 2, 251)
+CREAM = (240, 228, 196)
+GREEN_DARK = (24, 70, 40)
+
+
+def _mix(colour, share, key=MAGENTA):
+    return tuple(int(round((1 - share) * c + share * k)) for c, k in zip(colour, key))
+
+
+def _grunge(size=(160, 160)) -> np.ndarray:
+    """Cream panel with a dark-green distressed band, as a chroma cutout
+    leaves it: pale-pink scratches (cream + 20-30 % magenta), pink dots that
+    were cream dots in the dark texture, a key pinhole in the cream, real
+    red / navy / violet details and a few pink grains in the transparent
+    area around it."""
+    h, w = size
+    rgba = np.zeros((h, w, 4), np.uint8)
+    rgba[20:140, 20:140] = (*CREAM, 255)
+    rgba[60:100, 20:140] = (*GREEN_DARK, 255)
+    rng = np.random.default_rng(3)
+    # scratches in the cream: 1 px lines of cream + 25 % key
+    for y in (30, 34, 110, 118):
+        rgba[y, 30:120, :3] = _mix(CREAM, 0.25)
+    # dots in the dark band: 2x2 pink dots (cream dots mixed with key)
+    for _ in range(40):
+        y, x = rng.integers(62, 96), rng.integers(24, 134)
+        rgba[y:y + 2, x:x + 2, :3] = _mix(CREAM, 0.3)
+    # a key pinhole in the cream (mostly key)
+    rgba[125, 70, :3] = _mix(CREAM, 0.8)
+    # real artwork that must stay: red, navy outline, violet star
+    rgba[40:48, 40:60, :3] = (220, 30, 40)
+    rgba[124:126, 90:130, :3] = (35, 25, 60)
+    rgba[40:44, 100:104, :3] = (120, 50, 200)
+    # pink grains in the transparent margin
+    rgba[5, 5] = (*_mix(CREAM, 0.5), 200)
+    rgba[150:152, 150] = (*_mix(CREAM, 0.4), 255)
+    return rgba
+
+
+def _pink(rgb: np.ndarray) -> np.ndarray:
+    rgb = rgb.astype(np.int16)
+    tint = np.minimum(rgb[..., 0], rgb[..., 2]) - rgb[..., 1]
+    return (tint >= 12) & (np.abs(rgb[..., 0] - rgb[..., 2]) <= tint // 2 + 35)
+
+
+@pytest.mark.parametrize("key_areas", [False, True])
+def test_key_spill_cleans_grunge_specks_and_keeps_real_colours(processor, key_areas):
+    src = _grunge()
+    new, result = _run(processor, src, matte_key="#FC02FB", key_areas=key_areas)
+    visible = new[..., 3] > 0
+    assert not (_pink(new[..., :3]) & visible).any()
+    stats = result.edge_cleanup
+    assert stats["despilled_px"] > 0 and stats["speck_px"] >= 1
+    # scratches and dots went back to (about) cream
+    for y in (30, 34, 110, 118):
+        assert np.abs(new[y, 30:120, :3].astype(int) - CREAM).max() <= 24
+    # the pinhole is see-through now, not a pink dot
+    assert new[125, 70, 3] < 128
+    # real artwork untouched: red, navy, violet
+    assert (new[40:48, 40:60, :3] == (220, 30, 40)).all()
+    assert (new[124:126, 90:130, :3] == (35, 25, 60)).all()
+    assert (new[40:44, 100:104, :3] == (120, 50, 200)).all()
+    # pink grains in the margin are gone
+    assert new[5, 5, 3] == 0 and (new[150:152, 150, 3] == 0).all()
+    # the cream and green areas keep their colour and stay opaque
+    assert (new[22:28, 22:138, 3] == 255).all() and (new[22:28, 22:138, :3] == CREAM).all()
+    assert (new[70:72, 22:24, :3] == GREEN_DARK).all()
+
+
+def test_key_spill_pink_area_kept_unless_photo_has_no_pink(processor):
+    """A large pale-pink area is real artwork by default; when the shirt
+    photo holds no pink at all (key_areas) it is a see-through white panel."""
+    rgba = np.zeros((120, 120, 4), np.uint8)
+    rgba[10:110, 10:110] = (250, 250, 246, 255)
+    rgba[30:90, 30:90, :3] = _mix((250, 250, 246), 0.2)
+    kept, _ = _run(processor, rgba, matte_key="#FC02FB")
+    assert _pink(kept[40:80, 40:80, :3]).all()
+    cleaned, _ = _run(processor, rgba, matte_key="#FC02FB", key_areas=True)
+    assert not _pink(cleaned[30:90, 30:90, :3]).any()
+    assert np.abs(cleaned[40:80, 40:80, :3].astype(int) - (250, 250, 246)).max() <= 12
+
+
+def test_upscale_guard_fixes_only_pink_the_upscale_created():
+    from pod_studio.services.post_processor import suppress_upscale_key_tint
+
+    small = np.zeros((40, 40, 4), np.uint8)
+    small[..., 3] = 255
+    small[...] = (240, 240, 240, 255)
+    small[30:36, 30:36, :3] = (230, 120, 220)          # real pink detail
+    big = np.repeat(np.repeat(small, 4, 0), 4, 1).copy()
+    big[20, 20, :3] = (255, 200, 235)                  # ringing pixel
+    big[60:62, 100:102, :3] = (250, 190, 240)
+    fixed = suppress_upscale_key_tint(big, small, "#FC02FB")
+    assert fixed == 5
+    assert not _pink(big[:100, :100, :3]).any()
+    assert (big[124:140, 124:140, :3] == (230, 120, 220)).all()
+    assert suppress_upscale_key_tint(big.copy(), small, None) == 0
+
+
+def test_key_hue_share_of_photo(tmp_path):
+    from pod_studio.services.chroma_cutout import KEY_HUE_MAX_SHARE, key_hue_share
+
+    plain = Image.new("RGB", (300, 300), (20, 20, 25))
+    ImageDraw.Draw(plain).rectangle([80, 80, 220, 220], fill=(240, 228, 196))
+    plain.save(tmp_path / "plain.jpg")
+    pink = plain.copy()
+    ImageDraw.Draw(pink).ellipse([110, 110, 190, 190], fill=(235, 120, 210))
+    pink.save(tmp_path / "pink.jpg")
+    assert key_hue_share(tmp_path / "plain.jpg", "#FF00FF") < KEY_HUE_MAX_SHARE
+    assert key_hue_share(tmp_path / "pink.jpg", "#FF00FF") > KEY_HUE_MAX_SHARE
+
+
+def test_key_spill_green_key_unchanged(processor):
+    """Green key: olive / khaki artwork is common, a green tint proves
+    nothing — the in-design spill step stays off (rim cleanup only)."""
+    rgba = np.zeros((80, 80, 4), np.uint8)
+    rgba[10:70, 10:70] = (114, 127, 81, 255)
+    rgba[30:32, 20:60, :3] = (51, 63, 26)
+    new, result = _run(processor, rgba, matte_key="#02FA03", key_areas=True)
+    assert np.array_equal(new[10:70, 10:70], rgba[10:70, 10:70])
+    assert result.edge_cleanup["despilled_px"] == 0

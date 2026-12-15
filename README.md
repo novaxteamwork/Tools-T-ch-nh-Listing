@@ -229,7 +229,7 @@ Design tách trước khi có tính năng nhà in vẫn xuất đúng 4× như c
   - Alpha cũng đi qua **chính model AI** (như một ảnh xám), nên đường viền sắc, liền mạch và nằm khớp với màu. Vùng đục được chốt về đúng 255.
   - Khi phải dùng Lanczos, alpha được siết dốc quanh mốc 50%: viền gọn, không mờ nhoè, vẫn giữ nguyên hình dáng.
   - Nền ngoài luôn giữ `alpha = 0`: mọi điểm cách Design quá 3 px (ở kích thước 4×, theo dải tròn mượt) bị ép về 0, các điểm mờ có alpha < 3 bị xoá.
-- **Tốc độ:** khoảng 25–30 giây cho một Design 1100×1250 px trên Apple M1 (một lượt cho màu, một lượt cho alpha). Server upscale sẵn ngầm ngay khi tách nền xong và lưu cache (`<id>_x4v2.png`), nên bấm tải gần như có file ngay. Mẫu nào chưa xong hiện `⏳ đang upscale 4×…`.
+- **Tốc độ:** khoảng 25–30 giây cho một Design 1100×1250 px trên Apple M1 (một lượt cho màu, một lượt cho alpha). Server upscale sẵn ngầm ngay khi tách nền xong và lưu cache (`<id>_x4v3.png`), nên bấm tải gần như có file ngay. Mẫu nào chưa xong hiện `⏳ đang upscale 4×…`.
 
 ### Giữ nét mảnh khi tách nền
 
@@ -244,6 +244,37 @@ Design tách trước khi có tính năng nhà in vẫn xuất đúng 4× như c
   3. **Không đổi độ đục:** độ đục (alpha) của Design giữ đúng như lúc tách, nên chuyển tiếp mềm liên tục, không bật/tắt thành chấm. Nét mảnh 1–2 px không bị mờ, và lỗ trong chữ (O A B D P R Q 0 4 6 8 9) vẫn rỗng.
   4. **Loang màu ẩn:** điểm trong suốt hoàn toàn mang màu Design gần nhất thay vì màu key, nên khi phóng 4× hoặc fit khổ in, màu key không "rỉ" ngược vào viền.
 
+### Khử đốm hồng trong vết xước / grunge (nền magenta)
+
+Điểm kem/trắng trong vết xước nhỏ, lỗ chữ hay chấm hoạ tiết bị ChatGPT trộn với magenta (ví dụ `224,181,207` thay vì kem). Vì đã khá xa màu key nên bước tách nền giữ chúng **đục 100%**, và bước 2 ở trên (chỉ xử lý rìa bán trong suốt) không chạm tới. Bước khử ám mới (`cutout.final.edgeCleanup`: `despilled_px`, `palette_px`, `neutral_px`, `see_through_px`, `speck_px`) chạy trước bước 2:
+
+1. **Chỉ coi là ám hồng khi chứng minh được** C = (1−t)·S + t·K: C là pixel, K là magenta, S là màu sạch.
+   - Độ "ngả key" là `min(R,B) − G`, từ đó suy ra t.
+   - Bỏ phần key đi thì màu phải **trùng lại S** (sai lệch ≤ 40, và khớp tốt hơn ít nhất 2 lần so với khi chưa bỏ).
+   - Phần key phải **nhìn thấy được** (≥ 28 đơn vị RGB; ≥ 14 với pixel hồng rõ R ≈ B > G).
+   - Nhờ vậy đỏ, navy, tím thật của design không bị đụng (đã kiểm tra trên 12 Design thật).
+2. **Nguồn màu S**, theo thứ tự:
+   1. pixel đục bên cạnh trong bán kính 3 px;
+   2. với chấm hồng nhỏ (≤ 64 px) không có hàng xóm sạch, **bảng màu trung tính của chính Design** (trắng, kem, be, xám);
+   3. khi ảnh áo gốc chứng minh không có màu hồng, phần hồng còn sót được khử về trung tính.
+3. **Kết quả:**
+   - pixel lấy màu sạch;
+   - pixel chứa ≥ 25% key (lỗ kim gần như toàn magenta) giảm alpha tương ứng, thành **vết xước nhìn xuyên** đúng như bản in sờn;
+   - pixel ám nhẹ chỉ đổi màu, giữ nguyên độ đục (vùng đặc không bị lốm đốm trong suốt).
+4. **Màu hồng/tím thật được bảo vệ:**
+   - vùng ám hồng **rộng** (có lõi ≥ 9 px sau khi co 5×5) được coi là artwork và giữ nguyên;
+   - ngoại lệ: khi ảnh áo gốc gần như không có màu hồng (< 0,5% vùng in), vùng hồng rộng cũng là ám nền (ví dụ mảng trắng ChatGPT vẽ trong suốt 20% trên magenta) và được trả về trắng/kem;
+   - đo trên 80 job: ảnh của job nền magenta có 0–0,34% màu hồng, còn ảnh có design hồng thật có 3,6–27,6%.
+5. **Hạt hồng lẻ ≤ 4 px** nằm trong vùng trong suốt (không dính Design) bị xoá.
+6. **Nền xanh lá không áp dụng bước này**, vì xanh ô-liu, kaki, lá cây là artwork thường gặp.
+
+**Thứ tự với Real-ESRGAN 4×:** khử ám → loang màu ẩn → upscale 4×, để AI không bao giờ thấy màu key. Real-ESRGAN vẫn tự vẽ thêm vài điểm hồng lẻ (nhiễu vân ở mép trắng/đỏ), nên sau upscale có thêm một **bước chặn**:
+- điểm hồng ở ảnh 4× mà vị trí tương ứng trên Design (3×3) không hồng sẽ lấy màu trung bình của các điểm không hồng xung quanh (5×5);
+- màu hồng có sẵn trong Design được giữ nguyên;
+- bước này tốn thêm khoảng 2 giây cho mỗi lần upscale, và kết quả được cache (`_x4v3`).
+
+Đo trên 12 Design nền magenta thật: số điểm hồng nhìn thấy được giảm từ 5.443 xuống 0. Chỉ 0,01–0,7% điểm ảnh bị đổi, và hậu kỳ chậm thêm khoảng 0,1–0,2 giây.
+
   Nền trắng và chế độ AI vẫn dùng đường cũ (defringe + làm mượt cạnh).
 - **Prompt ChatGPT** yêu cầu thêm: giữ đúng kiểu và màu của nét, khung, hoa văn (không vẽ nét xám thành dải kem viền đen, không thêm viền sticker); khung đôi giữ rỗng; mảng màu phẳng sạch, không thêm lớp sần hay đốm; chừa lề khoảng 5% quanh Design. Gemini QA trừ điểm đúng các lỗi này (tiêu chí 5).
 - Mẫu đã tách trước bản cập nhật này: bấm **Tách nền lại cả lô** để áp dụng (Gemini QA sẽ chấm lại).
@@ -253,6 +284,83 @@ Design tách trước khi có tính năng nhà in vẫn xuất đúng 4× như c
 | `POD_UPSCALE_ENGINE` | `ai` | `ai` = Real-ESRGAN 4×; `lanczos` = không dùng AI. |
 | `POD_UPSCALE_THREADS` | `0` | Số luồng CPU cho AI (0 = tự động). |
 | `POD_UPSCALE_PREWARM` | `true` | Upscale sẵn ngay sau khi tách nền. |
+
+## Bài học chung (rút kinh nghiệm từ Gemini QA giữa các design)
+
+Mã: `pod_studio/services/shared_lessons.py`. Mục **📚 Bài học chung** nằm cuối trang Web.
+
+1. **Cộng dồn sau mỗi lượt chấm.** Lỗi của mỗi lượt Gemini chấm được xếp vào nhóm:
+   - xếp theo **từ khoá** trước: "cắt mất / thiếu", "nét dày hơn / thêm viền";
+   - không trúng từ khoá thì xếp theo **tiêu chí QA**: màu/độ cũ mờ, tỷ lệ/lề sát mép, nền key giữa các khung,
+     chữ, biên/chấm lẻ;
+   - kiểm tra kỹ thuật thất bại (`specks`, `soft_edges`) cũng được tính;
+   - chỉ đếm lỗi mức `critical` / `major` (đổi bằng `POD_LESSONS_COUNT_SEVERITIES`);
+   - mỗi lượt chấm là 1 sự kiện; chấm lại cùng lượt thì thay sự kiện cũ, không cộng dồn.
+2. **Cửa sổ trượt.** Nhóm nào xuất hiện ở ≥ `ngưỡng` lượt trong `N` lượt chấm gần nhất thì **câu nhắc viết sẵn**
+   (tiếng Anh, ngắn, cố định theo nhóm) được gắn vào prompt **lượt đầu** của design mới:
+   - tối đa `maxActive` câu, nhóm lặp nhiều nhất được ưu tiên;
+   - lỗi hết lặp lại thì câu nhắc tự rút ra, nên prompt không phình to;
+   - không bao giờ chép nguyên văn nhận xét Gemini về một ảnh vào prompt chung.
+3. **Gắn vào prompt nào:**
+   - Prompt 1: `prompt` và `backgroundInstruction`;
+   - Prompt 2: cả 2 chặng;
+   - chỉ ở lượt đầu. Lượt tách lại vẫn nhận đúng danh sách lỗi của chính design đó (`qa_feedback`) như trước;
+   - không có bài học nào đang bật thì prompt giữ nguyên như cũ.
+4. **Đo hiệu quả.** Mỗi sự kiện lưu danh sách bài học mà prompt của lượt đó đã mang. Trang Web so sánh điểm QA
+   lượt đầu khi **chưa có** và khi **có** bài học, kèm điểm theo từng bài học.
+5. **Quản lý.** Bật/tắt chung, chỉnh `N` / ngưỡng / số câu tối đa, và đặt từng bài học ở chế độ *Tự động* /
+   *Luôn bật* / *Tắt*.
+6. **Dữ liệu** lưu ở `storage/lessons/shared_lessons.json`. Lần chạy đầu, file được nạp từ các log
+   `qa_run*_try*.json` đã có.
+7. **API:** `GET /api/lessons`, `POST /api/lessons/settings`, `POST /api/lessons/{id}/mode`.
+8. **Chi phí:** không thêm lượt gọi ChatGPT hay Gemini nào.
+
+| Biến `.env` | Mặc định | Ý nghĩa |
+|---|---|---|
+| `POD_LESSONS_ENABLED` | `true` | Bật bài học chung (lần chạy đầu; sau đó chỉnh trên Web). |
+| `POD_LESSONS_WINDOW` | `50` | Cửa sổ trượt: số lượt chấm gần nhất. |
+| `POD_LESSONS_THRESHOLD` | `5` | Số lượt có lỗi nhóm đó để bật câu nhắc. |
+| `POD_LESSONS_MAX_ACTIVE` | `5` | Số câu nhắc tối đa trong một prompt. |
+
+Bộ câu nhắc nằm ở `LESSONS` trong `shared_lessons.py`. Thêm nhóm mới bằng một `Lesson(...)`.
+
+## Luồng 2 (chọn khi tải ảnh lên)
+
+Ở khu tải ảnh, chọn **Luồng 1** (mặc định, như cũ) hoặc **Luồng 2**. Luồng áp dụng cho cả lô.
+
+Luồng 2 xử lý ảnh trước khi gửi ChatGPT (`pod_studio/services/flow2_preprocess.py`), trên **ảnh gốc đủ độ phân
+giải**, không phải bản 1500 px:
+1. **Tìm vùng design:**
+   - lấy màu áo là màu phổ biến nhất của vùng mịn giữa ảnh;
+   - vùng áo = vùng cùng màu áo quanh tâm ảnh; vùng in = phần không cùng màu áo hoặc có nét sắc, nằm bên trong áo;
+   - các mảng in nằm gần nhau được gộp lại;
+   - nét chạm vào khung (chữ sát cổ áo, tóc…) được nới khung để lấy vào.
+2. **Chốt an toàn** (không bao giờ cắt mất design). Giữ **cả ảnh** khi:
+   - không tìm thấy vùng in gần tâm;
+   - khung quá nhỏ (< 2%) hoặc gần bằng cả ảnh (> 95%);
+   - khung chứa < 45% chi tiết sắc nét trên áo, tức design in mờ, khó tách.
+3. **Đệm** 8% kích thước design (tối thiểu 2.5% cạnh ảnh), rồi crop.
+4. **Phóng to** cạnh dài lên 2048 px (Lanczos, tối đa ×4).
+5. **Làm nét** bằng unsharp mask. Màu không đổi.
+6. Lưu `storage/jobs/<jobId>/source_flow2.jpg`. ChatGPT nhận ảnh này, kể cả ở lượt chạy lại.
+   **Gemini QA vẫn so với ảnh gốc đầy đủ**, nên nếu crop thiếu thì QA vẫn bắt được.
+7. Sau đó design đi tiếp đúng các bước của Luồng 1: tách design, tách nền/khử ám hồng, AI 4×, xuất khổ nhà in,
+   Gemini QA.
+8. **Tối đa 2 lượt chạy:** 1 lượt chính + 1 lượt chạy lại nếu QA chưa đạt (`POD_FLOW2_MAX_RUNS`).
+
+Xem ảnh trung gian:
+- trên thẻ design có nhãn "Luồng 2 · crop …% ảnh, ×… → xem";
+- trong cửa sổ so sánh có link "Luồng 2: ảnh gửi ChatGPT";
+- API: `GET /api/design-jobs/{id}/flow2-image`;
+- log server: dòng `flow 2 prepared | … crop=… x… → WxH`.
+
+| Biến `.env` | Mặc định | Ý nghĩa |
+|---|---|---|
+| `POD_FLOW2_MAX_RUNS` | `2` | Số lượt chạy tối đa của lô Luồng 2. |
+| `POD_FLOW2_TARGET_SIDE` | `2048` | Cạnh dài ảnh gửi ChatGPT. |
+| `POD_FLOW2_CROP_PADDING` | `0.08` | Đệm quanh vùng design. |
+| `POD_FLOW2_SHARPEN_PERCENT` | `120` | Độ làm nét (unsharp mask). |
+| `POD_FLOW2_JPEG_QUALITY` | `92` | Chất lượng JPEG ảnh gửi ChatGPT. |
 
 ## Dữ liệu
 
